@@ -69,6 +69,32 @@ describe('buildSummaryTools 与固定 ResponseFormat', () => {
     expect(props.add.items?.properties).not.toHaveProperty('tier');
   });
 
+  it('update_npcs 好感字段使用显式 type 的 anyOf(integer enum | null),且 update_knowledge.add.who 说明下游忽略非名册角色', () => {
+    const tools = buildSummaryTools({ hasTimeTags: false, includeKnowledge: true, includeVars: true });
+    const npcsTool = tools.find(t => t.function.name === 'update_npcs')!;
+    const npcProps = npcsTool.function.parameters.properties as Record<
+      string,
+      { items?: { properties?: Record<string, Record<string, unknown>> } }
+    >;
+    for (const bucket of ['add', 'update'] as const) {
+      for (const field of ['affinityInner', 'affinityOuter'] as const) {
+        const schema = npcProps[bucket].items?.properties?.[field];
+        expect(schema).toBeDefined();
+        expect(schema).not.toHaveProperty('enum');
+        expect(schema?.anyOf).toEqual([
+          { type: 'integer', enum: [-2, -1, 0, 1, 2] },
+          { type: 'null' },
+        ]);
+      }
+    }
+
+    const knowledgeTool = tools.find(t => t.function.name === 'update_knowledge')!;
+    const knowledgeProps = knowledgeTool.function.parameters.properties as {
+      add: { items: { properties: { who: { description?: string } } } };
+    };
+    expect(knowledgeProps.add.items.properties.who.description).toContain('下游忽略');
+  });
+
   it('固定形状 schema 均启用 strict:true 且 batch 不带 minItems/maxItems', () => {
     for (const fmt of [RESUMMARY_RESPONSE_FORMAT, BATCH_SUMMARY_RESPONSE_FORMAT, QUERY_REWRITE_RESPONSE_FORMAT]) {
       expect(fmt.type).toBe('json_schema');
@@ -229,11 +255,42 @@ describe('mergeAndValidateSummaryToolCalls:并行域工具归并', () => {
     expect(out.validToolCallIds.has('tc_fix')).toBe(true);
     const merged = mergeSummaryDeltas(
       { summary: '已有摘要', timeStart: 't1', timeEnd: 't2', items: { add: [{ name: '钥匙', qty: 1 }] } },
-      out.mergedPartial,
+      out.validatedDelta,
     );
     expect(merged.summary).toBe('已有摘要');
     expect(merged.items?.add).toHaveLength(1);
     expect(merged.plans?.resolve).toEqual([{ id: 'p1', outcome: 'done' }]);
+  });
+
+  it('record_summary 缺少时间时把 summary 留在 fallbackPartial,修复轮仅补时间可复用 existingSummary', () => {
+    const turn1 = mergeAndValidateSummaryToolCalls(
+      [
+        toolCall('tc_sum', 'record_summary', { summary: '林舟拿到黄铜钥匙。' }),
+        toolCall('tc_item', 'update_items', { add: [{ name: '黄铜钥匙', qty: 1 }] }),
+      ],
+      '',
+      baseCtx,
+    );
+    expect(turn1.result.ok).toBe(false);
+    expect(turn1.validToolCallIds.has('tc_sum')).toBe(false);
+    expect(turn1.validToolCallIds.has('tc_item')).toBe(true);
+    expect(turn1.validatedDelta).toEqual({ items: { add: [{ name: '黄铜钥匙', qty: 1 }] } });
+    expect(turn1.fallbackPartial).toEqual({ summary: '林舟拿到黄铜钥匙。' });
+
+    const turn2 = mergeAndValidateSummaryToolCalls(
+      [toolCall('tc_time_fix', 'record_summary', { timeStart: '2026/9/10 10:00', timeEnd: '2026/9/10 10:05' })],
+      '',
+      baseCtx,
+      { requireSummary: true, existingSummary: turn1.fallbackPartial.summary },
+    );
+    expect(turn2.result.ok).toBe(true);
+    expect(turn2.validToolCallIds.has('tc_time_fix')).toBe(true);
+    expect(turn2.validatedDelta).toEqual({
+      summary: '林舟拿到黄铜钥匙。',
+      timeStart: '2026/9/10 10:00',
+      timeEnd: '2026/9/10 10:05',
+    });
+    expect(turn2.fallbackPartial).toEqual({});
   });
 });
 
@@ -306,6 +363,70 @@ describe('边界校验器:拦截非法字段并精确定位', () => {
     expect(repairMsgs[3].role).toBe('user');
     expect(repairMsgs[3].content).toContain('record_summary');
     expect(repairMsgs[3].content).toContain('不要重复调用已返回 ok:true 的工具');
+  });
+
+  it('跨调用 update_plans 冲突(同轮双调用与跨轮修复)拒绝冲突调用并标记 toolCallId', () => {
+    const sameTurnCalls: ToolCall[] = [
+      toolCall('tc_sum', 'record_summary', { summary: '测试冲突', timeStart: 't1', timeEnd: 't2' }),
+      toolCall('tc_upd', 'update_plans', { update: [{ id: 'p1', targetTime: '明天' }] }),
+      toolCall('tc_res', 'update_plans', { resolve: [{ id: 'p1', outcome: 'done' }] }),
+    ];
+    const sameTurn = mergeAndValidateSummaryToolCalls(sameTurnCalls, '', baseCtx);
+    expect(sameTurn.result.ok).toBe(false);
+    expect(sameTurn.validToolCallIds.has('tc_sum')).toBe(true);
+    expect(sameTurn.validToolCallIds.has('tc_upd')).toBe(true);
+    expect(sameTurn.validToolCallIds.has('tc_res')).toBe(false);
+    expect(sameTurn.validatedDelta.plans).toEqual({ update: [{ id: 'p1', targetTime: '明天' }] });
+    if (!sameTurn.result.ok) {
+      expect(sameTurn.result.issues).toEqual([
+        expect.objectContaining({ toolCallId: 'tc_res', toolName: 'update_plans' }),
+      ]);
+      const repairMsgs = buildToolRepairMessages(sameTurnCalls, sameTurn.validToolCallIds, sameTurn.result.issues);
+      expect(repairMsgs[1]).toMatchObject({ role: 'tool', tool_call_id: 'tc_upd', content: '{"ok":true}' });
+      expect(repairMsgs[2]).toMatchObject({ role: 'tool', tool_call_id: 'tc_res' });
+      if (repairMsgs[2].role === 'tool') {
+        expect(JSON.parse(repairMsgs[2].content)).toMatchObject({ ok: false });
+        expect(repairMsgs[2].content).toContain('p1');
+      }
+    }
+
+    const reverseCalls: ToolCall[] = [
+      toolCall('tc_sum', 'record_summary', { summary: '反向冲突', timeStart: 't1', timeEnd: 't2' }),
+      toolCall('tc_res', 'update_plans', { resolve: [{ id: 'p1', outcome: 'done' }] }),
+      toolCall('tc_upd', 'update_plans', { update: [{ id: 'p1', targetTime: '明天' }] }),
+    ];
+    const reversed = mergeAndValidateSummaryToolCalls(reverseCalls, '', baseCtx);
+    expect(reversed.result.ok).toBe(false);
+    expect(reversed.validToolCallIds.has('tc_res')).toBe(true);
+    expect(reversed.validToolCallIds.has('tc_upd')).toBe(false);
+    expect(reversed.validatedDelta.plans).toEqual({ resolve: [{ id: 'p1', outcome: 'done' }] });
+    if (!reversed.result.ok) {
+      expect(reversed.result.issues).toEqual([
+        expect.objectContaining({ toolCallId: 'tc_upd', toolName: 'update_plans' }),
+      ]);
+    }
+
+    const crossTurnCalls: ToolCall[] = [
+      toolCall('tc_res_cross', 'update_plans', { resolve: [{ id: 'p1', outcome: 'done' }] }),
+    ];
+    const crossTurn = mergeAndValidateSummaryToolCalls(crossTurnCalls, '', baseCtx, {
+      requireSummary: false,
+      existingPlans: { update: [{ id: 'p1', targetTime: '明天' }] },
+    });
+    expect(crossTurn.result.ok).toBe(false);
+    expect(crossTurn.validToolCallIds.has('tc_res_cross')).toBe(false);
+    expect(crossTurn.validatedDelta.plans).toBeUndefined();
+    if (!crossTurn.result.ok) {
+      expect(crossTurn.result.issues).toEqual([
+        expect.objectContaining({ toolCallId: 'tc_res_cross', toolName: 'update_plans' }),
+      ]);
+      const repairMsgs = buildToolRepairMessages(crossTurnCalls, crossTurn.validToolCallIds, crossTurn.result.issues);
+      expect(repairMsgs[0]).toMatchObject({ role: 'tool', tool_call_id: 'tc_res_cross' });
+      if (repairMsgs[0].role === 'tool') {
+        expect(JSON.parse(repairMsgs[0].content)).toMatchObject({ ok: false });
+        expect(repairMsgs[0].content).toContain('p1');
+      }
+    }
   });
 
   it('includeKnowledge=false 时静默忽略模型硬塞的 knowledge 而不报错', () => {

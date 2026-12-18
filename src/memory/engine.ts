@@ -1001,23 +1001,23 @@ function resolveSender(task: TaskType): Sender | { error: string } {
     const apiLabel = channel ? `渠道「${channel.name}」(${channel.model})` : '主 API(主界面当前在用)';
     const presetLabel = presetName === undefined ? 'ST 当前预设' : `ST 预设「${presetName}」`;
     return {
+      kind: 'preset',
       send: (messages, opts) => requestViaPreset(messages, { ...opts, presetName, channel }),
       label: `${apiLabel} · ${presetLabel}`,
-      preset: true,
     };
   }
   if (channel) {
     return {
+      kind: 'secondary',
       send: messages => requestCompletion(channel, messages),
       label: `渠道「${channel.name}」(${channel.model})`,
-      preset: false,
       channel,
     };
   }
   if (!mainApiAvailable()) {
     return { error: '未指派副 API 渠道,且当前主 API 不可用(请填好主 API 后重试,或为本任务单独指派渠道)' };
   }
-  return { send: messages => requestViaMainApi(messages), label: '主 API(主界面当前在用)', preset: false };
+  return { kind: 'main', send: messages => requestViaMainApi(messages), label: '主 API(主界面当前在用)' };
 }
 
 /** 预设模式的任务消息:切换头 + 本插件任务正文 + 收尾指令(破限/设定类交给预设,不重复附加)。 */
@@ -1183,9 +1183,9 @@ async function summarizeFloorWork(
   const history = renderHistoryNodes(selectHistoryNodesBefore(memory.summaries, chat, beforeIndex));
 
   // 预设模式:世界书/角色卡/人设由预设按主聊同款规则提供,这里不再取
-  const worldInfo = sender.preset ? '' : await fetchWorldInfo(chat, targets, ctx.name1, ctx.name2);
-  const charCard = sender.preset ? '' : fetchCharCard();
-  const persona = sender.preset ? '' : fetchUserPersona();
+  const worldInfo = sender.kind === 'preset' ? '' : await fetchWorldInfo(chat, targets, ctx.name1, ctx.name2);
+  const charCard = sender.kind === 'preset' ? '' : fetchCharCard();
+  const persona = sender.kind === 'preset' ? '' : fetchUserPersona();
 
   const openPlansOrdered = stateBefore.plans.filter(p => p.status === 'open');
   // 了解清单只给相关角色(主要/在场/本轮正文点名),省 token;顺序即提示词里的 k1/k2…
@@ -1237,7 +1237,7 @@ async function summarizeFloorWork(
 
   const checklist = buildSummaryThinking(ctx.name1, !!knowledgeShown);
   let messages: TextChatMsg[] = [];
-  const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
+  const jb = sender.kind === 'preset' ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
   if (jb) messages.push({ role: 'system', content: jb });
   if (charCard) messages.push({ role: 'system', content: buildCharCardSystem(charCard) });
   if (persona) messages.push({ role: 'system', content: buildPersonaSystem(persona) });
@@ -1250,7 +1250,7 @@ async function summarizeFloorWork(
   );
   // 预设模式下「请求已发起」以提示词定型为准(组装期间还要排队、改写全局状态)
   let sendOpts: SendOptions | undefined;
-  if (sender.preset) {
+  if (sender.kind === 'preset') {
     messages = presetTaskMessages(messages);
     sendOpts = {
       worldInfoScanPrompts: buildScanPrompts(chat, targets, ctx.name1, ctx.name2),
@@ -1394,9 +1394,9 @@ async function summarizeBatchWork(
   const content = segments.join('\n\n');
 
   // 世界书按整块合并正文激活一次(省去逐楼激活);预设模式交给预设
-  const worldInfo = sender.preset ? '' : await fetchWorldInfo(chat, allTargets, ctx.name1, ctx.name2);
-  const charCard = sender.preset ? '' : fetchCharCard();
-  const persona = sender.preset ? '' : fetchUserPersona();
+  const worldInfo = sender.kind === 'preset' ? '' : await fetchWorldInfo(chat, allTargets, ctx.name1, ctx.name2);
+  const charCard = sender.kind === 'preset' ? '' : fetchCharCard();
+  const persona = sender.kind === 'preset' ? '' : fetchUserPersona();
 
   const prompt = buildBatchSummaryPrompt({
     user: ctx.name1,
@@ -1410,7 +1410,7 @@ async function summarizeBatchWork(
 
   const checklist = buildBatchThinking(block.length);
   let messages: TextChatMsg[] = [];
-  const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
+  const jb = sender.kind === 'preset' ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
   if (jb) messages.push({ role: 'system', content: jb });
   if (charCard) messages.push({ role: 'system', content: buildCharCardSystem(charCard) });
   if (persona) messages.push({ role: 'system', content: buildPersonaSystem(persona) });
@@ -1421,7 +1421,7 @@ async function summarizeBatchWork(
     { role: 'system', content: checklist },
   );
   let sendOpts: SendOptions | undefined;
-  if (sender.preset) {
+  if (sender.kind === 'preset') {
     messages = presetTaskMessages(messages);
     sendOpts = { worldInfoScanPrompts: buildScanPrompts(chat, allTargets, ctx.name1, ctx.name2) };
   }
@@ -1653,7 +1653,7 @@ export async function checkResummary(): Promise<number> {
     const prompt = buildResummaryPrompt({ user: ctx.name1, char: ctx.name2, content, level: level + 1 });
 
     try {
-      const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
+      const jb = sender.kind === 'preset' ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
       let messages: TextChatMsg[] = [];
       if (jb) messages.push({ role: 'system', content: jb });
       // 自定义模板已自带全部补充段时 system 为空;空内容消息部分接口会拒收
@@ -1662,7 +1662,7 @@ export async function checkResummary(): Promise<number> {
         { role: 'user', content: prompt.user + hints },
         { role: 'system', content: RESUMMARY_THINKING_CHECKLIST },
       );
-      if (sender.preset) messages = presetTaskMessages(messages);
+      if (sender.kind === 'preset') messages = presetTaskMessages(messages);
       const delta = await runStructuredResummary(sender, messages, { level: level + 1, logLabel: '总结' });
 
       // 生成上层节点收纳这批(**不删 batch**),时间戳取批内最新,排在它们之后
@@ -1805,7 +1805,7 @@ export async function summarizeSelected(nodeIds: string[]): Promise<{ made: numb
   engineState.running = true;
   engineState.lastError = '';
   try {
-    const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
+    const jb = sender.kind === 'preset' ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
     let messages: TextChatMsg[] = [];
     if (jb) messages.push({ role: 'system', content: jb });
     // 同自动压缩:system 可能为空,空消息不发
@@ -1814,7 +1814,7 @@ export async function summarizeSelected(nodeIds: string[]): Promise<{ made: numb
       { role: 'user', content: prompt.user + hints },
       { role: 'system', content: RESUMMARY_THINKING_CHECKLIST },
     );
-    if (sender.preset) messages = presetTaskMessages(messages);
+    if (sender.kind === 'preset') messages = presetTaskMessages(messages);
     const delta = await runStructuredResummary(sender, messages, { level, logLabel: '强制总结' });
 
     // 时间范围:picked 已按楼层升序 → 首个有起始的作 start,末个有结束的作 end(同 checkResummary)

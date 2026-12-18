@@ -407,4 +407,257 @@ describe('structuredRunner 与 engine 集成', () => {
     expect(memory.items).toEqual([expect.objectContaining({ name: '通行证', qty: 1 })]);
     expect(chat[0].extra?.bbs_leaf?.delta.plans).toBeUndefined();
   });
+
+  it('tools 模式下正文 JSON 回退重试不会重复累加 items.add(修复成功与耗尽保底)', async () => {
+    const seedLeaf: LeafExtra = {
+      id: 'leaf-seed-content',
+      text: '约定取回钥匙。',
+      delta: { plans: { add: [{ kind: 'plan', content: '拿到黄铜钥匙' }] } },
+      timeStart: '2026/9/10 09:00',
+      timeEnd: '2026/9/10 09:30',
+      createdAt: 1,
+      swipe: 0,
+      v: 1,
+    };
+    const chat = [msg(false, { extra: { bbs_leaf: seedLeaf } }), msg(true), msg(false)];
+    useChat(chat);
+
+    const spy = vi
+      .spyOn(client, 'requestCompletionResult')
+      .mockResolvedValueOnce({
+        content: JSON.stringify({
+          summary: '正文回退初稿。',
+          timeStart: '2026/9/10 10:00',
+          timeEnd: '2026/9/10 10:05',
+          items: { add: [{ name: '黄铜钥匙', qty: 1 }] },
+          plans: { resolve: [{ id: 'p99', outcome: 'done' }] },
+        }),
+        toolCalls: [],
+      })
+      .mockResolvedValueOnce({
+        content: JSON.stringify({
+          summary: '正文回退修复版。',
+          timeStart: '2026/9/10 10:00',
+          timeEnd: '2026/9/10 10:05',
+          items: { add: [{ name: '黄铜钥匙', qty: 1 }] },
+          plans: { resolve: [{ id: 'p1', outcome: 'done', reason: '已拿到钥匙' }] },
+        }),
+        toolCalls: [],
+      });
+
+    await summarizeFloor(2);
+
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(chat[2].extra?.bbs_leaf?.text).toBe('正文回退修复版。');
+    expect(chat[2].extra?.bbs_leaf?.delta.items?.add).toEqual([{ name: '黄铜钥匙', qty: 1 }]);
+    expect(memory.items).toEqual([expect.objectContaining({ name: '黄铜钥匙', qty: 1 })]);
+    expect(memory.plans[0]).toMatchObject({ content: '拿到黄铜钥匙', status: 'resolved', outcome: 'done' });
+
+    const exhaustChat = [msg(true), msg(false)];
+    useChat(exhaustChat);
+    spy.mockReset();
+    spy
+      .mockResolvedValueOnce({
+        content: JSON.stringify({
+          summary: '耗尽初稿。',
+          timeStart: '2026/9/10 11:00',
+          timeEnd: '2026/9/10 11:05',
+          items: { add: [{ name: '铜币', qty: 3 }] },
+          plans: { resolve: [{ id: 'p9', outcome: 'done' }] },
+        }),
+        toolCalls: [],
+      })
+      .mockResolvedValueOnce({
+        content: JSON.stringify({
+          summary: '耗尽次稿。',
+          timeStart: '2026/9/10 11:00',
+          timeEnd: '2026/9/10 11:05',
+          items: { add: [{ name: '铜币', qty: 3 }] },
+          plans: { resolve: [{ id: 'p9', outcome: 'done' }] },
+        }),
+        toolCalls: [],
+      });
+
+    await summarizeFloor(1);
+
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(exhaustChat[1].extra?.bbs_leaf?.text).toBe('耗尽次稿。');
+    expect(exhaustChat[1].extra?.bbs_leaf?.delta.items?.add).toEqual([{ name: '铜币', qty: 3 }]);
+    expect(memory.items).toEqual([expect.objectContaining({ name: '铜币', qty: 3 })]);
+  });
+
+  it('record_summary 首轮缺时间标签时,次轮仅补 timeStart/timeEnd 可复用首轮 summary 成功落盘', async () => {
+    const chat = [msg(true), msg(false)];
+    useChat(chat);
+
+    const spy = vi
+      .spyOn(client, 'requestCompletionResult')
+      .mockResolvedValueOnce({
+        content: '<thinking>核对完成</thinking>',
+        toolCalls: [
+          {
+            id: 'tc_sum_no_time',
+            type: 'function',
+            function: {
+              name: 'record_summary',
+              arguments: JSON.stringify({ summary: '林舟从艾琳手中接过黄铜钥匙。' }),
+            },
+          },
+          {
+            id: 'tc_item',
+            type: 'function',
+            function: {
+              name: 'update_items',
+              arguments: JSON.stringify({ add: [{ name: '黄铜钥匙', qty: 1 }] }),
+            },
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_sum_time_only',
+            type: 'function',
+            function: {
+              name: 'record_summary',
+              arguments: JSON.stringify({
+                timeStart: '2026/9/10 10:00',
+                timeEnd: '2026/9/10 10:05',
+              }),
+            },
+          },
+        ],
+      });
+
+    await summarizeFloor(1);
+
+    expect(spy).toHaveBeenCalledTimes(2);
+    const toolReplies = spy.mock.calls[1][1].filter(m => m.role === 'tool');
+    expect(toolReplies).toHaveLength(2);
+    expect(toolReplies[0]).toMatchObject({ role: 'tool', tool_call_id: 'tc_sum_no_time' });
+    if (toolReplies[0].role === 'tool') {
+      expect(JSON.parse(toolReplies[0].content)).toMatchObject({ ok: false });
+      expect(toolReplies[0].content).toContain('timeStart');
+      expect(toolReplies[0].content).toContain('timeEnd');
+    }
+    expect(toolReplies[1]).toMatchObject({ role: 'tool', tool_call_id: 'tc_item', content: '{"ok":true}' });
+
+    expect(chat[1].extra?.bbs_leaf?.text).toBe('林舟从艾琳手中接过黄铜钥匙。');
+    expect(chat[1].extra?.bbs_leaf?.timeStart).toBe('2026/9/10 10:00');
+    expect(chat[1].extra?.bbs_leaf?.timeEnd).toBe('2026/9/10 10:05');
+    expect(memory.items).toEqual([expect.objectContaining({ name: '黄铜钥匙', qty: 1 })]);
+  });
+
+  it('跨轮修复中 update_plans 对同一计划冲突调用会被拒绝并回传 ok:false', async () => {
+    settings.apiSettings.summaryMaxRetries = 2;
+    const seedLeaf: LeafExtra = {
+      id: 'leaf-seed-plan-conflict',
+      text: '定下两项计划。',
+      delta: {
+        plans: {
+          add: [
+            { kind: 'plan', content: '拿到黄铜钥匙' },
+            { kind: 'plan', content: '核对档案室卷宗' },
+          ],
+        },
+      },
+      timeStart: '2026/9/10 09:00',
+      timeEnd: '2026/9/10 09:30',
+      createdAt: 1,
+      swipe: 0,
+      v: 1,
+    };
+    const chat = [msg(false, { extra: { bbs_leaf: seedLeaf } }), msg(true), msg(false)];
+    useChat(chat);
+
+    const spy = vi
+      .spyOn(client, 'requestCompletionResult')
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_sum',
+            type: 'function',
+            function: {
+              name: 'record_summary',
+              arguments: JSON.stringify({
+                summary: '推迟取钥匙时间并核对卷宗。',
+                timeStart: '2026/9/10 10:00',
+                timeEnd: '2026/9/10 10:15',
+              }),
+            },
+          },
+          {
+            id: 'tc_plan_upd',
+            type: 'function',
+            function: {
+              name: 'update_plans',
+              arguments: JSON.stringify({ update: [{ id: 'p1', targetTime: '明天' }] }),
+            },
+          },
+          {
+            id: 'tc_item_bad',
+            type: 'function',
+            function: {
+              name: 'update_items',
+              arguments: JSON.stringify({ add: [{ name: '手电筒', qty: 0 }] }),
+            },
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_item_fix',
+            type: 'function',
+            function: {
+              name: 'update_items',
+              arguments: JSON.stringify({ add: [{ name: '手电筒', qty: 1 }] }),
+            },
+          },
+          {
+            id: 'tc_plan_conflict',
+            type: 'function',
+            function: {
+              name: 'update_plans',
+              arguments: JSON.stringify({ resolve: [{ id: 'p1', outcome: 'done' }] }),
+            },
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_plan_ok',
+            type: 'function',
+            function: {
+              name: 'update_plans',
+              arguments: JSON.stringify({ resolve: [{ id: 'p2', outcome: 'done', reason: '已完成核对' }] }),
+            },
+          },
+        ],
+      });
+
+    await summarizeFloor(2);
+
+    expect(spy).toHaveBeenCalledTimes(3);
+    const thirdMsgs = spy.mock.calls[2][1];
+    const secondTurnReplies = thirdMsgs.filter(
+      m => m.role === 'tool' && (m.tool_call_id === 'tc_item_fix' || m.tool_call_id === 'tc_plan_conflict'),
+    );
+    expect(secondTurnReplies).toHaveLength(2);
+    expect(secondTurnReplies[0]).toMatchObject({ role: 'tool', tool_call_id: 'tc_item_fix', content: '{"ok":true}' });
+    expect(secondTurnReplies[1]).toMatchObject({ role: 'tool', tool_call_id: 'tc_plan_conflict' });
+    if (secondTurnReplies[1].role === 'tool') {
+      expect(JSON.parse(secondTurnReplies[1].content)).toMatchObject({ ok: false });
+      expect(secondTurnReplies[1].content).toContain('p1');
+    }
+
+    expect(memory.items).toEqual([expect.objectContaining({ name: '手电筒', qty: 1 })]);
+    expect(memory.plans[0]).toMatchObject({ content: '拿到黄铜钥匙', status: 'open', targetTime: '明天' });
+    expect(memory.plans[1]).toMatchObject({ content: '核对档案室卷宗', status: 'resolved', outcome: 'done' });
+  });
 });

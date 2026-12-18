@@ -4,6 +4,7 @@ import {
   markCapabilityUnsupported,
   requestCompletionResult,
   type ChatMsg,
+  type ResponseFormat,
   type TextChatMsg,
 } from '@/api/client';
 import { apiSettings, type ApiChannel } from '@/api/settings';
@@ -26,6 +27,7 @@ import {
   type SummaryValidationContext,
   type ValidatedSummaryDelta,
   type ValidationIssue,
+  type ValidationResult,
 } from './structured';
 import type { SummaryDelta } from './types';
 
@@ -34,12 +36,23 @@ export interface StructuredSendOptions {
   onAssembled?: () => void;
 }
 
-export interface StructuredSender {
-  send: (messages: TextChatMsg[], opts?: StructuredSendOptions) => Promise<string>;
-  label: string;
-  preset: boolean;
-  channel?: ApiChannel;
-}
+export type StructuredSender =
+  | {
+      kind: 'secondary';
+      send: (messages: TextChatMsg[], opts?: StructuredSendOptions) => Promise<string>;
+      label: string;
+      channel: ApiChannel;
+    }
+  | {
+      kind: 'main';
+      send: (messages: TextChatMsg[], opts?: StructuredSendOptions) => Promise<string>;
+      label: string;
+    }
+  | {
+      kind: 'preset';
+      send: (messages: TextChatMsg[], opts?: StructuredSendOptions) => Promise<string>;
+      label: string;
+    };
 
 type SummaryTier = 'tools' | 'jsonObject' | 'text';
 type FixedShapeTier = 'jsonSchema' | 'jsonObject' | 'text';
@@ -49,7 +62,7 @@ function maxRetriesCount(): number {
 }
 
 function activeSecondaryChannel(sender: StructuredSender): ApiChannel | undefined {
-  if (sender.preset || !sender.channel) return undefined;
+  if (sender.kind !== 'secondary') return undefined;
   return apiSettings.structuredOutputMode === 'off' ? undefined : sender.channel;
 }
 
@@ -114,6 +127,8 @@ export async function runStructuredSummary(
       });
       const convo: ChatMsg[] = [...messages, { role: 'system', content: buildSummaryToolDirective(ctx.hasTimeTags) }];
       let accumulated: Partial<SummaryDelta> = {};
+      let fallbackScalar: Partial<SummaryDelta> | undefined;
+      let fallbackCandidate: Partial<SummaryDelta> | undefined;
       let lastIssues: ValidationIssue[] = [];
       let lastErr: unknown;
       let lastRaw = '';
@@ -133,16 +148,35 @@ export async function runStructuredSummary(
           const needSummary = summaryIncompleteIssues(accumulated, ctx).length > 0;
           const merged = mergeAndValidateSummaryToolCalls(res.toolCalls, res.content, ctx, {
             requireSummary: needSummary,
+            existingSummary: accumulated.summary ?? fallbackCandidate?.summary,
+            existingPlans: accumulated.plans,
           });
-          accumulated = mergeSummaryDeltas(accumulated, merged.mergedPartial);
 
-          const remainingRequired = summaryIncompleteIssues(accumulated, ctx);
-          if (merged.result.ok && remainingRequired.length === 0 && accumulated.summary) {
-            return accumulated as ValidatedSummaryDelta;
+          if (merged.usedContentFallback) {
+            if (merged.result.ok) {
+              return merged.result.value;
+            }
+            if (merged.fallbackPartial.summary) {
+              fallbackCandidate = merged.fallbackPartial;
+            }
+            lastIssues = merged.result.issues;
+          } else {
+            accumulated = mergeSummaryDeltas(accumulated, merged.validatedDelta);
+            if (merged.fallbackPartial.summary) {
+              fallbackScalar = mergeSummaryDeltas(fallbackScalar ?? {}, merged.fallbackPartial);
+            }
+            if (fallbackScalar?.summary) {
+              fallbackCandidate = mergeSummaryDeltas(accumulated, fallbackScalar);
+            }
+
+            const remainingRequired = summaryIncompleteIssues(accumulated, ctx);
+            if (merged.result.ok && remainingRequired.length === 0 && accumulated.summary) {
+              return accumulated as ValidatedSummaryDelta;
+            }
+
+            const turnIssues = merged.result.ok ? remainingRequired : merged.result.issues;
+            lastIssues = turnIssues.length ? turnIssues : remainingRequired;
           }
-
-          const turnIssues = merged.result.ok ? remainingRequired : merged.result.issues;
-          lastIssues = turnIssues.length ? turnIssues : remainingRequired;
 
           if (attempt < maxRetries) {
             if (res.toolCalls.length > 0) {
@@ -176,9 +210,10 @@ export async function runStructuredSummary(
       }
 
       if (downgraded) continue;
-      if (accumulated.summary) {
+      const fallback = accumulated.summary ? accumulated : fallbackCandidate;
+      if (fallback?.summary) {
         console.warn('[柏宝书] 摘要修复额度已用尽,保留已校验字段保底落盘:', lastIssues);
-        return accumulated as ValidatedSummaryDelta;
+        return fallback as ValidatedSummaryDelta;
       }
       throw summaryErrorFromRaw(lastRaw, lastErr);
     }
@@ -255,24 +290,22 @@ export async function runStructuredSummary(
   throw new Error('摘要失败:无可用协议档位');
 }
 
-/**
- * 总结 / 二次总结执行器(固定形状 { thinking, summary }):
- * 独立副 API 自动走 json_schema → json_object → text 降级链;主 API / 预设走 text。
- */
-export async function runStructuredResummary(
+async function runFixedShapeJson<T>(
   sender: StructuredSender,
   messages: TextChatMsg[],
-  opts: {
-    level: number;
-    logLabel?: string;
+  spec: {
+    schemaFormat: ResponseFormat;
+    repairMode: 'resummary' | 'batch';
+    logLabel: string;
+    errorSubject: string;
+    includeIssueReason?: boolean;
     sendOpts?: StructuredSendOptions;
+    validate: (parsed: unknown) => ValidationResult<T>;
   },
-): Promise<{ summary: string }> {
+): Promise<T> {
   const channel = activeSecondaryChannel(sender);
   const tiers: FixedShapeTier[] = channel ? ['jsonSchema', 'jsonObject', 'text'] : ['text'];
   const maxRetries = maxRetriesCount();
-  const what = opts.level === 1 ? '总结' : '二次总结';
-  const logLabel = opts.logLabel ?? '总结';
 
   for (const tier of tiers) {
     if (tier !== 'text' && channel && isCapabilityUnsupported(channel.url, channel.model, tier)) {
@@ -283,6 +316,7 @@ export async function runStructuredResummary(
       tier === 'text' ? [...messages] : [...messages, { role: 'system', content: JSON_MODE_DIRECTIVE }];
     let lastErr: unknown;
     let lastRaw = '';
+    let lastIssues: ValidationIssue[] = [];
     let downgraded = false;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -292,20 +326,19 @@ export async function runStructuredResummary(
             ? (
                 await requestCompletionResult(channel, convo, {
                   protocol: {
-                    responseFormat:
-                      tier === 'jsonSchema' ? RESUMMARY_RESPONSE_FORMAT : JSON_OBJECT_RESPONSE_FORMAT,
+                    responseFormat: tier === 'jsonSchema' ? spec.schemaFormat : JSON_OBJECT_RESPONSE_FORMAT,
                   },
                 })
               ).content
-            : await sender.send(convo, opts.sendOpts);
+            : await sender.send(convo, spec.sendOpts);
         lastRaw = raw;
-        console.log(`[柏宝书] ${logLabel}原始返回(未清洗):\n`, raw);
+        console.log(`[柏宝书] ${spec.logLabel}原始返回(未清洗):\n`, raw);
 
         const parsed = extractJsonObject<unknown>(raw);
-        const vr = parsed ? validateResummary(parsed) : null;
+        const vr = parsed ? spec.validate(parsed) : null;
         if (vr?.ok) return vr.value;
 
-        const issues: ValidationIssue[] = vr
+        lastIssues = vr
           ? vr.issues
           : [
               {
@@ -315,9 +348,9 @@ export async function runStructuredResummary(
             ];
         if (attempt < maxRetries) {
           if (raw.trim()) {
-            convo.push({ role: 'assistant', content: raw }, buildTextRepairMessage(issues, 'resummary'));
+            convo.push({ role: 'assistant', content: raw }, buildTextRepairMessage(lastIssues, spec.repairMode));
           }
-          console.log(`[柏宝书] ${logLabel}第 ${attempt + 1} 次校验失败,发起修复:`, issues);
+          console.log(`[柏宝书] ${spec.logLabel}第 ${attempt + 1} 次校验失败,发起修复:`, lastIssues);
         }
       } catch (err) {
         if (tier !== 'text' && channel && isProtocolUnsupportedError(err, tier)) {
@@ -338,10 +371,38 @@ export async function runStructuredResummary(
 
     if (downgraded) continue;
     if (lastErr instanceof Error) throw lastErr;
-    throw new Error(lastRaw.trim() ? `${what}失败:AI道歉或掉格式` : `${what}失败:AI空回`);
+    if (!lastRaw.trim()) throw new Error(`${spec.errorSubject}失败:AI空回`);
+    const detail = spec.includeIssueReason
+      ? lastIssues.map(i => `${i.path}: ${i.message}`).join('; ') || 'AI道歉或掉格式'
+      : 'AI道歉或掉格式';
+    throw new Error(`${spec.errorSubject}失败:${detail}`);
   }
 
-  throw new Error(`${what}失败:无可用协议档位`);
+  throw new Error(`${spec.errorSubject}失败:无可用协议档位`);
+}
+
+/**
+ * 总结 / 二次总结执行器(固定形状 { thinking, summary }):
+ * 独立副 API 自动走 json_schema → json_object → text 降级链;主 API / 预设走 text。
+ */
+export async function runStructuredResummary(
+  sender: StructuredSender,
+  messages: TextChatMsg[],
+  opts: {
+    level: number;
+    logLabel?: string;
+    sendOpts?: StructuredSendOptions;
+  },
+): Promise<{ summary: string }> {
+  const what = opts.level === 1 ? '总结' : '二次总结';
+  return runFixedShapeJson(sender, messages, {
+    schemaFormat: RESUMMARY_RESPONSE_FORMAT,
+    repairMode: 'resummary',
+    logLabel: opts.logLabel ?? '总结',
+    errorSubject: what,
+    sendOpts: opts.sendOpts,
+    validate: validateResummary,
+  });
 }
 
 /**
@@ -356,82 +417,14 @@ export async function runStructuredBatchSummary(
     sendOpts?: StructuredSendOptions;
   } = {},
 ): Promise<BatchFloorEntry[]> {
-  const channel = activeSecondaryChannel(sender);
-  const tiers: FixedShapeTier[] = channel ? ['jsonSchema', 'jsonObject', 'text'] : ['text'];
-  const maxRetries = maxRetriesCount();
-
-  for (const tier of tiers) {
-    if (tier !== 'text' && channel && isCapabilityUnsupported(channel.url, channel.model, tier)) {
-      continue;
-    }
-
-    const convo: TextChatMsg[] =
-      tier === 'text' ? [...messages] : [...messages, { role: 'system', content: JSON_MODE_DIRECTIVE }];
-    let lastErr: unknown;
-    let lastRaw = '';
-    let lastReason = '';
-    let downgraded = false;
-
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      try {
-        const raw =
-          tier !== 'text' && channel
-            ? (
-                await requestCompletionResult(channel, convo, {
-                  protocol: {
-                    responseFormat:
-                      tier === 'jsonSchema' ? BATCH_SUMMARY_RESPONSE_FORMAT : JSON_OBJECT_RESPONSE_FORMAT,
-                  },
-                })
-              ).content
-            : await sender.send(convo, opts.sendOpts);
-        lastRaw = raw;
-        console.log('[柏宝书] 批量摘要原始返回(未清洗):\n', raw);
-
-        const parsed = extractJsonObject<unknown>(raw);
-        const vr = parsed ? validateBatchFloors(parsed, floorCount) : null;
-        if (vr?.ok) return vr.value.floors;
-
-        const issues: ValidationIssue[] = vr
-          ? vr.issues
-          : [
-              {
-                path: '$',
-                message: raw.trim() ? '输出不是合法 JSON 对象(可能含未闭合思维链或非 JSON 文本)' : 'AI 返回空内容',
-              },
-            ];
-        lastReason = issues.map(i => `${i.path}: ${i.message}`).join('; ');
-        if (attempt < maxRetries) {
-          if (raw.trim()) {
-            convo.push({ role: 'assistant', content: raw }, buildTextRepairMessage(issues, 'batch'));
-          }
-          console.log(`[柏宝书] 批量摘要第 ${attempt + 1} 次校验失败,发起修复:`, issues);
-        }
-      } catch (err) {
-        if (tier !== 'text' && channel && isProtocolUnsupportedError(err, tier)) {
-          markCapabilityUnsupported(channel.url, channel.model, tier);
-          console.warn(
-            `[柏宝书] 副 API 端点不支持 ${tier} 协议,本次会话自动降级:`,
-            err instanceof Error ? err.message : String(err),
-          );
-          downgraded = true;
-          break;
-        }
-        lastErr = err;
-        if (attempt < maxRetries) {
-          console.log(`[柏宝书] 第 ${attempt + 1} 次尝试失败,重试:`, err instanceof Error ? err.message : String(err));
-        }
-      }
-    }
-
-    if (downgraded) continue;
-    if (lastErr instanceof Error) throw lastErr;
-    throw new Error(
-      lastRaw.trim()
-        ? `批量摘要失败:${lastReason || 'AI道歉或掉格式'}`
-        : '批量摘要失败:AI空回',
-    );
-  }
-
-  throw new Error('批量摘要失败:无可用协议档位');
+  const result = await runFixedShapeJson(sender, messages, {
+    schemaFormat: BATCH_SUMMARY_RESPONSE_FORMAT,
+    repairMode: 'batch',
+    logLabel: '批量摘要',
+    errorSubject: '批量摘要',
+    includeIssueReason: true,
+    sendOpts: opts.sendOpts,
+    validate: parsed => validateBatchFloors(parsed, floorCount),
+  });
+  return result.floors;
 }

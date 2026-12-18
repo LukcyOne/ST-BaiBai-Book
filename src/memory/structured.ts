@@ -77,7 +77,8 @@ export interface ToolMergeValidationOutput {
   result: ValidationResult<ValidatedSummaryDelta>;
   validToolCallIds: Set<string>;
   usedContentFallback: boolean;
-  mergedPartial: Partial<SummaryDelta>;
+  validatedDelta: Partial<SummaryDelta>;
+  fallbackPartial: Partial<SummaryDelta>;
 }
 
 export const JSON_OBJECT_RESPONSE_FORMAT: ResponseFormat = { type: 'json_object' };
@@ -173,7 +174,7 @@ export const QUERY_REWRITE_JSON_DIRECTIVE =
 /* ============ 单楼摘要按域拆分工具注册表(不设 strict:true,避免 OpenAI strict 拒收可选稀疏字段) ============ */
 
 const NPC_AFFINITY_SCHEMA = {
-  enum: [-2, -1, 0, 1, 2, null],
+  anyOf: [{ type: 'integer', enum: [-2, -1, 0, 1, 2] }, { type: 'null' }],
   description: '五档定性估计(-2 到 2);null 表示明确恢复未知;无变化省略',
 };
 
@@ -498,7 +499,7 @@ export function buildSummaryTools(opts: SummaryToolOptions): ToolDefinition[] {
               items: {
                 type: 'object',
                 properties: {
-                  who: { type: 'string', description: '知情角色名(须在 NPC 名册中)' },
+                  who: { type: 'string', description: '知情角色名(须在 NPC 名册中,非名册角色将在下游忽略)' },
                   text: { type: 'string', description: '该角色知道或以为的主角之事' },
                 },
                 required: ['who', 'text'],
@@ -998,6 +999,7 @@ function validatePlansField(
   raw: unknown,
   openPlanCount: number,
   issues: ValidationIssue[],
+  existing?: { updateKeys?: ReadonlySet<string>; resolveKeys?: ReadonlySet<string> },
 ): SummaryDelta['plans'] | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (!isPlainObject(raw)) {
@@ -1005,7 +1007,8 @@ function validatePlansField(
     return undefined;
   }
   const out: NonNullable<SummaryDelta['plans']> = {};
-  const updatedKeys = new Set<string>();
+  const updatedKeys = new Set<string>(existing?.updateKeys);
+  const resolvedKeys = existing?.resolveKeys;
 
   if (raw.add !== undefined) {
     if (!Array.isArray(raw.add)) {
@@ -1072,6 +1075,10 @@ function validatePlansField(
                 ? `无效的计划编号(当前仅允许 p1..p${openPlanCount})`
                 : '当前没有未了结计划可更新',
           });
+          return;
+        }
+        if (resolvedKeys?.has(key)) {
+          issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼同时 update 和 resolve` });
           return;
         }
         const item: PlanUpdateItem = { id: String(entry.id).trim() };
@@ -1332,7 +1339,8 @@ function validateLifeDetailsField(
   return Object.keys(out).length ? out : undefined;
 }
 
-function validateKnowledgeField(
+// 仅校验字段形态与 kN 编号边界;NPC 名册归属过滤留给下游 finalizeKnowledge 统一处理。
+function validateKnowledgeShape(
   raw: unknown,
   knowledgeCount: number,
   issues: ValidationIssue[],
@@ -1572,7 +1580,7 @@ export function validateSummaryDelta(
   if (lifeDetails) partial.lifeDetails = lifeDetails;
 
   if (ctx.includeKnowledge) {
-    const knowledge = validateKnowledgeField(raw.knowledge, ctx.knowledgeCount, issues);
+    const knowledge = validateKnowledgeShape(raw.knowledge, ctx.knowledgeCount, issues);
     if (knowledge) partial.knowledge = knowledge;
   }
 
@@ -1667,19 +1675,47 @@ export function mergeSummaryDeltas(base: Partial<SummaryDelta>, patch: Partial<S
   return out;
 }
 
+function isSummaryToolName(name: string): name is SummaryToolName {
+  return SUMMARY_TOOL_NAME_SET.has(name);
+}
+
+function collectPlanRefKeys(
+  items: ReadonlyArray<PlanUpdateItem | PlanResolveItem> | undefined,
+  openPlanCount: number,
+): Set<string> {
+  const keys = new Set<string>();
+  if (!items) return keys;
+  for (const item of items) {
+    const rawId = typeof item === 'string' ? item : item.id;
+    const key = parsePlanRefKey(rawId, openPlanCount);
+    if (key) keys.add(key);
+  }
+  return keys;
+}
+
 function validateSingleToolCall(
   name: SummaryToolName,
   args: Record<string, unknown>,
   ctx: SummaryValidationContext,
+  extra: {
+    existingSummary?: string;
+    existingPlanUpdateKeys?: ReadonlySet<string>;
+    existingPlanResolveKeys?: ReadonlySet<string>;
+  } = {},
 ): { issues: ValidationIssue[]; slice: Partial<SummaryDelta> } {
   const issues: ValidationIssue[] = [];
   const slice: Partial<SummaryDelta> = {};
 
   switch (name) {
     case 'record_summary': {
-      const summary = nonEmptyString(args.summary);
-      if (!summary) issues.push({ path: 'summary', message: '必须提供非空摘要正文 summary' });
-      else slice.summary = summary;
+      const rawSummary = args.summary;
+      if (rawSummary !== undefined && rawSummary !== null && typeof rawSummary !== 'string') {
+        issues.push({ path: 'summary', message: '必须是字符串' });
+      } else {
+        const summary = nonEmptyString(rawSummary) ?? nonEmptyString(extra.existingSummary);
+        if (!summary) issues.push({ path: 'summary', message: '必须提供非空摘要正文 summary' });
+        else slice.summary = summary;
+      }
 
       if (args.timeStart !== undefined && args.timeStart !== null) {
         if (typeof args.timeStart !== 'string') issues.push({ path: 'timeStart', message: '必须是字符串' });
@@ -1745,7 +1781,10 @@ function validateSingleToolCall(
       return { issues, slice };
     }
     case 'update_plans': {
-      const plans = validatePlansField(args, ctx.openPlanCount, issues);
+      const plans = validatePlansField(args, ctx.openPlanCount, issues, {
+        updateKeys: extra.existingPlanUpdateKeys,
+        resolveKeys: extra.existingPlanResolveKeys,
+      });
       if (plans) slice.plans = plans;
       return { issues, slice };
     }
@@ -1756,7 +1795,7 @@ function validateSingleToolCall(
     }
     case 'update_knowledge': {
       if (!ctx.includeKnowledge) return { issues, slice };
-      const knowledge = validateKnowledgeField(args, ctx.knowledgeCount, issues);
+      const knowledge = validateKnowledgeShape(args, ctx.knowledgeCount, issues);
       if (knowledge) slice.knowledge = knowledge;
       return { issues, slice };
     }
@@ -1777,7 +1816,11 @@ export function mergeAndValidateSummaryToolCalls(
   toolCalls: ToolCall[],
   content: string,
   ctx: SummaryValidationContext,
-  opts: { requireSummary?: boolean } = {},
+  opts: {
+    requireSummary?: boolean;
+    existingSummary?: string;
+    existingPlans?: SummaryDelta['plans'];
+  } = {},
 ): ToolMergeValidationOutput {
   const requireSummary = opts.requireSummary ?? true;
   const validToolCallIds = new Set<string>();
@@ -1791,7 +1834,8 @@ export function mergeAndValidateSummaryToolCalls(
         result,
         validToolCallIds,
         usedContentFallback: true,
-        mergedPartial: result.ok ? result.value : (result.partial ?? {}),
+        validatedDelta: {},
+        fallbackPartial: result.ok ? result.value : (result.partial ?? {}),
       };
     }
     return {
@@ -1808,13 +1852,17 @@ export function mergeAndValidateSummaryToolCalls(
       },
       validToolCallIds,
       usedContentFallback: false,
-      mergedPartial: {},
+      validatedDelta: {},
+      fallbackPartial: {},
     };
   }
 
   const allIssues: ValidationIssue[] = [];
-  let mergedPartial: Partial<SummaryDelta> = {};
+  let validatedDelta: Partial<SummaryDelta> = {};
+  let fallbackPartial: Partial<SummaryDelta> = {};
   let sawRecordSummary = false;
+  const acceptedPlanUpdateKeys = collectPlanRefKeys(opts.existingPlans?.update, ctx.openPlanCount);
+  const acceptedPlanResolveKeys = collectPlanRefKeys(opts.existingPlans?.resolve, ctx.openPlanCount);
 
   for (const tc of toolCalls) {
     const rawName = tc.function.name;
@@ -1829,7 +1877,7 @@ export function mergeAndValidateSummaryToolCalls(
       });
       continue;
     }
-    if (!SUMMARY_TOOL_NAME_SET.has(rawName)) {
+    if (!isSummaryToolName(rawName)) {
       allIssues.push({
         path: rawName,
         message: `未知工具名 "${rawName}"`,
@@ -1838,58 +1886,60 @@ export function mergeAndValidateSummaryToolCalls(
       });
       continue;
     }
-    const name = rawName as SummaryToolName;
+    const name = rawName;
     if (name === 'record_summary') sawRecordSummary = true;
 
-    const { issues, slice } = validateSingleToolCall(name, parsedArgs, ctx);
+    const { issues, slice } = validateSingleToolCall(name, parsedArgs, ctx, {
+      existingSummary: opts.existingSummary,
+      existingPlanUpdateKeys: acceptedPlanUpdateKeys,
+      existingPlanResolveKeys: acceptedPlanResolveKeys,
+    });
     for (const issue of issues) {
       allIssues.push({ ...issue, toolCallId: tc.id, toolName: name });
     }
     if (issues.length === 0) {
       validToolCallIds.add(tc.id);
-      mergedPartial = mergeSummaryDeltas(mergedPartial, slice);
-    } else if (name === 'record_summary' && slice.summary) {
-      mergedPartial = mergeSummaryDeltas(mergedPartial, slice);
-    }
-  }
-
-  if (mergedPartial.plans?.update?.length && mergedPartial.plans?.resolve?.length) {
-    const updKeys = new Set(
-      mergedPartial.plans.update.map(u => parsePlanRefKey(u.id, ctx.openPlanCount)).filter((x): x is string => !!x),
-    );
-    for (const r of mergedPartial.plans.resolve) {
-      const ref = typeof r === 'string' ? r : r.id;
-      const key = parsePlanRefKey(ref, ctx.openPlanCount);
-      if (key && updKeys.has(key)) {
-        allIssues.push({ path: 'plans.resolve', message: `计划 ${key} 不能在同一楼同时 update 和 resolve` });
+      validatedDelta = mergeSummaryDeltas(validatedDelta, slice);
+      if (name === 'update_plans' && slice.plans) {
+        for (const k of collectPlanRefKeys(slice.plans.update, ctx.openPlanCount)) {
+          acceptedPlanUpdateKeys.add(k);
+        }
+        for (const k of collectPlanRefKeys(slice.plans.resolve, ctx.openPlanCount)) {
+          acceptedPlanResolveKeys.add(k);
+        }
       }
+    } else if (name === 'record_summary' && slice.summary) {
+      fallbackPartial = mergeSummaryDeltas(fallbackPartial, slice);
     }
   }
 
-  if (requireSummary && !mergedPartial.summary && !sawRecordSummary) {
+  if (requireSummary && !validatedDelta.summary && !sawRecordSummary) {
     allIssues.push({
       path: 'record_summary',
       message: '缺少必填工具调用 record_summary(至少需提供 summary)',
     });
   }
 
-  if (allIssues.length === 0 && (mergedPartial.summary || !requireSummary)) {
+  if (allIssues.length === 0 && (validatedDelta.summary || !requireSummary)) {
     return {
-      result: { ok: true, value: mergedPartial as ValidatedSummaryDelta },
+      result: { ok: true, value: validatedDelta as ValidatedSummaryDelta },
       validToolCallIds,
       usedContentFallback: false,
-      mergedPartial,
+      validatedDelta,
+      fallbackPartial,
     };
   }
+  const combinedPartial = mergeSummaryDeltas(validatedDelta, fallbackPartial);
   return {
     result: {
       ok: false,
       issues: allIssues,
-      ...(Object.keys(mergedPartial).length > 0 ? { partial: mergedPartial } : {}),
+      ...(Object.keys(combinedPartial).length > 0 ? { partial: combinedPartial } : {}),
     },
     validToolCallIds,
     usedContentFallback: false,
-    mergedPartial,
+    validatedDelta,
+    fallbackPartial,
   };
 }
 
