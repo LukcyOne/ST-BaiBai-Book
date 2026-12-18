@@ -18,13 +18,6 @@ import type {
   VarOp,
 } from './types';
 
-/**
- * 副 API 结构化输出协议层(纯函数,无 ST/Vue/网络依赖):
- *  - 单楼摘要的按域拆分工具定义(Tool Calling,方案 A);
- *  - 总结 / 批量补摘 / 查询重写的固定形状 JSON Schema(response_format);
- *  - 统一边界校验器、工具调用归并器、局部修复消息构造器。
- */
-
 export const SUMMARY_TOOL_NAMES = [
   'record_summary',
   'update_scene_focus',
@@ -86,8 +79,6 @@ export interface ToolMergeValidationOutput {
   usedContentFallback: boolean;
   mergedPartial: Partial<SummaryDelta>;
 }
-
-/* ============ 固定形状 ResponseFormat(总结 / 批量补摘 / 查询重写) ============ */
 
 export const JSON_OBJECT_RESPONSE_FORMAT: ResponseFormat = { type: 'json_object' };
 
@@ -159,8 +150,6 @@ export const QUERY_REWRITE_RESPONSE_FORMAT: ResponseFormat = {
     },
   },
 };
-
-/* ============ 协议系统指令(精简中文,配合既有规则消息追加在末尾) ============ */
 
 export function buildSummaryToolDirective(hasTimeTags: boolean): string {
   const timeTip = hasTimeTags
@@ -572,8 +561,6 @@ export function buildSummaryTools(opts: SummaryToolOptions): ToolDefinition[] {
   return tools;
 }
 
-/* ============ 基础类型守卫与短序号校验 ============ */
-
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
@@ -616,8 +603,6 @@ function isValidKnowledgeRef(raw: unknown, knowledgeCount: number): boolean {
   const n = Number(m[1]);
   return Number.isInteger(n) && n >= 1 && n <= knowledgeCount;
 }
-
-/* ============ 分域边界校验器 ============ */
 
 function validateSceneFocusField(raw: unknown, issues: ValidationIssue[]): SceneFocus | null | undefined {
   if (raw === undefined) return undefined;
@@ -1370,7 +1355,6 @@ function validateKnowledgeField(
           issues.push({ path: prefix, message: '必须是对象' });
           return;
         }
-        // 不因名册外或主角名报错:finalizeKnowledge 会按既定语义静默过滤非名册角色
         const who = nonEmptyString(entry.who) ?? nonEmptyString(entry.subject) ?? nonEmptyString(entry.name);
         const text = nonEmptyString(entry.text);
         if (!who) {
@@ -1607,8 +1591,6 @@ export function validateSummaryDelta(
   };
 }
 
-/* ============ 增量归并(用于并行工具归并与修复轮合并) ============ */
-
 function concatOpt<T>(a?: T[], b?: T[]): T[] | undefined {
   if (!a?.length) return b?.length ? [...b] : undefined;
   if (!b?.length) return [...a];
@@ -1684,8 +1666,6 @@ export function mergeSummaryDeltas(base: Partial<SummaryDelta>, patch: Partial<S
 
   return out;
 }
-
-/* ============ Tool Calling 归并 + 分工具校验 ============ */
 
 function validateSingleToolCall(
   name: SummaryToolName,
@@ -1869,12 +1849,10 @@ export function mergeAndValidateSummaryToolCalls(
       validToolCallIds.add(tc.id);
       mergedPartial = mergeSummaryDeltas(mergedPartial, slice);
     } else if (name === 'record_summary' && slice.summary) {
-      // record_summary 字段全是覆盖标量,不会因修复轮重复累积;保留合法标量以供耗尽重试时保底落盘。
       mergedPartial = mergeSummaryDeltas(mergedPartial, slice);
     }
   }
 
-  // 跨多次 update_plans 调用检查同编号 update + resolve 冲突
   if (mergedPartial.plans?.update?.length && mergedPartial.plans?.resolve?.length) {
     const updKeys = new Set(
       mergedPartial.plans.update.map(u => parsePlanRefKey(u.id, ctx.openPlanCount)).filter((x): x is string => !!x),
@@ -1914,8 +1892,6 @@ export function mergeAndValidateSummaryToolCalls(
     mergedPartial,
   };
 }
-
-/* ============ 局部修复消息构造器 ============ */
 
 export function buildToolRepairMessages(
   toolCalls: ToolCall[],
@@ -1981,8 +1957,6 @@ export function buildTextRepairMessage(
   ];
   return { role: 'user', content: lines.join('\n') };
 }
-
-/* ============ 批量补摘 / 总结 / 查询重写 边界校验与解析 ============ */
 
 export function validateBatchFloors(raw: unknown, expectedCount: number): ValidationResult<ValidatedBatchResult> {
   if (!isPlainObject(raw)) {

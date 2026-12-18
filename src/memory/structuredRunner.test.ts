@@ -245,11 +245,8 @@ describe('structuredRunner 与 engine 集成', () => {
     await summarizeFloor(3);
 
     expect(spy).toHaveBeenCalledTimes(3);
-    // 调用 1:尝试 tools → 400
     expect(spy.mock.calls[0][2]?.protocol?.tools?.length).toBeGreaterThan(0);
-    // 调用 2:同楼立刻降级 json_object → 成功
     expect(spy.mock.calls[1][2]?.protocol?.responseFormat).toEqual({ type: 'json_object' });
-    // 调用 3:下一楼直接跳过 tools 走 json_object
     expect(spy.mock.calls[2][2]?.protocol?.tools).toBeUndefined();
     expect(spy.mock.calls[2][2]?.protocol?.responseFormat).toEqual({ type: 'json_object' });
     expect(chat[1].extra?.bbs_leaf?.text).toBe('第一楼降级 JSON 成功。');
@@ -289,7 +286,6 @@ describe('structuredRunner 与 engine 集成', () => {
     expect(textSpy).toHaveBeenCalledOnce();
     expect(memory.summaries[0]?.text).toBe('降级纯文本总结成功。');
 
-    // 同一渠道随后跑批量补摘:因为 jsonSchema 与 jsonObject 已被记为不支持,直接走 text(零 400 浪费)
     const batchChat = [msg(true), msg(false), msg(true), msg(false, { mes: '第二段回复。' })];
     useChat(batchChat);
     textSpy.mockResolvedValueOnce(
@@ -303,7 +299,6 @@ describe('structuredRunner 与 engine 集成', () => {
 
     const batchRes = await batchBackfill({ floors: [1, 3] });
     expect(batchRes).toMatchObject({ done: 2, total: 2 });
-    // resSpy 未再增加任何调用,证明能力缓存命中
     expect(resSpy).toHaveBeenCalledTimes(2);
     expect(batchChat[1].extra?.bbs_leaf?.text).toBe('批量一楼。');
     expect(batchChat[3].extra?.bbs_leaf?.text).toBe('批量二楼。');

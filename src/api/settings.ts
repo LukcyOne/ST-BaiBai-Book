@@ -540,7 +540,6 @@ function normalize(raw: unknown): ApiSettings {
     Number.isFinite(merged.summaryMaxRetries) && merged.summaryMaxRetries >= 0
       ? Math.floor(merged.summaryMaxRetries)
       : 1;
-  // 格式约束策略:仅四个合法值,旧数据缺失/非法回退 auto
   merged.structuredOutputMode =
     merged.structuredOutputMode === 'auto' ||
     merged.structuredOutputMode === 'tools' ||

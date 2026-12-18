@@ -1426,7 +1426,6 @@ async function summarizeBatchWork(
     sendOpts = { worldInfoScanPrompts: buildScanPrompts(chat, allTargets, ctx.name1, ctx.name2) };
   }
 
-  // 解析 { floors: [...] };校验长度等于块楼数(缺楼/多楼都算失败,触发修复/回退)
   const list = await runStructuredBatchSummary(sender, messages, block.length, { sendOpts });
 
   // 逐楼落叶(块内顺序,严格按 block 升序)。批量只取 summary + 起止时间:

@@ -29,13 +29,6 @@ import {
 } from './structured';
 import type { SummaryDelta } from './types';
 
-/**
- * 统一结构化执行器:协调协议分层降级、端点能力缓存、边界校验与局部修复闭环。
- *  - 主 API 与 ST 预设模式始终走 text 档,保持原有提示词与行为完全不变;
- *  - 独立副 API 按 structuredOutputMode 自动启用 tools / json_schema / json_object,
- *    遇到端点协议拒绝(400/422/501 等)立即记入会话缓存并降级,不白白消耗重试额度。
- */
-
 export interface StructuredSendOptions {
   worldInfoScanPrompts?: TextChatMsg[];
   onAssembled?: () => void;
@@ -45,7 +38,6 @@ export interface StructuredSender {
   send: (messages: TextChatMsg[], opts?: StructuredSendOptions) => Promise<string>;
   label: string;
   preset: boolean;
-  /** 仅独立副 API 渠道有值;主 API 与 ST 预设模式为 undefined */
   channel?: ApiChannel;
 }
 
@@ -191,7 +183,6 @@ export async function runStructuredSummary(
       throw summaryErrorFromRaw(lastRaw, lastErr);
     }
 
-    // jsonObject 档或 text 档(含主 API 与 ST 预设模式)
     const convo: TextChatMsg[] =
       tier === 'jsonObject'
         ? [...messages, { role: 'system', content: JSON_MODE_DIRECTIVE }]

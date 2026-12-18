@@ -268,7 +268,6 @@ describe('边界校验器:拦截非法字段并精确定位', () => {
     expect(paths).toContain('lifeDetails.update[0].id');
     expect(paths).toContain('knowledge.remove[0]');
     expect(paths).toContain('vars[0].valueJson');
-    // 即使子域报错,合法 summary 仍保留在 partial 中用于耗尽重试保底
     expect(res.partial?.summary).toBe('测试摘要');
   });
 

@@ -26,7 +26,6 @@ export type TextChatMsg =
   | { role: 'system' | 'user'; content: string }
   | { role: 'assistant'; content: string };
 
-/** 完整 OpenAI Chat Completions 消息联合类型(含 tool_calls 与 tool 回传)。 */
 export type ChatMsg =
   | { role: 'system' | 'user'; content: string }
   | { role: 'assistant'; content: string | null; tool_calls?: ToolCall[] }
@@ -95,8 +94,6 @@ function normalizeUrl(url: string): string {
 function alternateUrl(url: string): string {
   return /\/v1$/i.test(url) ? url.replace(/\/v1$/i, '') : `${url}/v1`;
 }
-
-/* ============ 端点协议能力缓存(单次会话内记住不支持 tools / json_schema / json_object 的端点) ============ */
 
 const unsupportedCapabilities = new Map<string, Set<EndpointCapabilityKey>>();
 
@@ -202,9 +199,6 @@ async function withTimeout<T>(
   }
 }
 
-/**
- * 发起一次补全请求,返回完整结构化结果(content + toolCalls + finishReason)。
- */
 export async function requestCompletionResult(
   channel: ApiChannel,
   messages: ChatMsg[],
@@ -295,7 +289,6 @@ export function buildRequestBody(
     if (protocol?.responseFormat) {
       extraBody.response_format = protocol.responseFormat;
     }
-    // excludeParams 同样作用在 custom_include_body 内(例如屏蔽代理不认的 parallel_tool_calls)
     for (const key of excludedKeys) delete extraBody[key];
 
     body = {
@@ -357,7 +350,6 @@ async function requestCompletionResultAtUrl(
       throw new ApiError(`副 API 请求失败 (${resp.status}): ${text.slice(0, 300)}`, resp.status);
     }
 
-    // 流式:按 SSE 增量拼接正文与 tool_calls;非流式:直接解析 JSON。
     if (stream) {
       const result = await readSseResult(resp);
       if (!result.content && !result.toolCalls.length) throw new ApiError('副 API 返回空内容');
@@ -390,7 +382,6 @@ function upstreamErrorMessage(err: unknown): string {
   return String(err).slice(0, 300);
 }
 
-/** 规整非流式或尾块里的 tool_calls 数组;缺 id 时补稳定兜底编号。 */
 function normalizeToolCalls(raw: unknown): ToolCall[] {
   if (!Array.isArray(raw)) return [];
   const out: ToolCall[] = [];
@@ -420,7 +411,6 @@ function normalizeToolCalls(raw: unknown): ToolCall[] {
 }
 
 /**
- * 读取 SSE 流(text/event-stream),同时拼接 delta.content 与按 index 归并的 delta.tool_calls。
  * ST 的 generate 端点在 stream=true 时透传上游 SSE:每行 `data: {json}`,以 `data: [DONE]` 结束。
  */
 async function readSseResult(resp: Response): Promise<CompletionResult> {
@@ -536,7 +526,6 @@ async function readSseResult(resp: Response): Promise<CompletionResult> {
   };
 }
 
-/** 从标准 OpenAI 非流式响应体提取文本与 tool_calls */
 function extractCompletionResult(data: unknown): CompletionResult {
   if (!data || typeof data !== 'object') return { content: '', toolCalls: [] };
   const rec = data as Record<string, unknown>;

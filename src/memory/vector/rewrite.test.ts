@@ -104,7 +104,6 @@ describe('query rewrite:response_format 自动降级与能力缓存', () => {
     const extra = JSON.parse(body.custom_include_body as string);
     expect(extra.enable_thinking).toBe(false);
     expect(extra.response_format.type).toBe('json_schema');
-    // system 仍仅在 index 0,中间不插 system
     expect(body.messages.filter((m: { role: string }) => m.role === 'system')).toHaveLength(1);
     expect(body.messages[0].role).toBe('system');
     expect(body.messages.at(-1).role).toBe('user');
@@ -114,19 +113,15 @@ describe('query rewrite:response_format 自动降级与能力缓存', () => {
   it('400 拒 json_schema、ST 200 error 拒 json_object 时自动降级到纯文本并缓存', async () => {
     const fetchMock = vi
       .fn<typeof fetch>()
-      // 第 1 次 rewriteQuery:json_schema → 400
       .mockResolvedValueOnce(new Response('response_format json_schema is not supported', { status: 400 }))
-      // 第 1 次 rewriteQuery:json_object → ST 代理 200 包装上游错误
       .mockResolvedValueOnce(
         Response.json({ error: { message: 'This model does not support response_format json_object' } }),
       )
-      // 第 1 次 rewriteQuery:text → 成功
       .mockResolvedValueOnce(
         Response.json({
           choices: [{ message: { content: 'INTENT: 寻找钥匙位置\nQ1: 档案室 钥匙' } }],
         }),
       )
-      // 第 2 次 rewriteQuery:直接跳过 json_schema 和 json_object,零 400
       .mockResolvedValueOnce(
         Response.json({
           choices: [{ message: { content: 'INTENT: 第二次查询\nQ1: 抽屉 钥匙' } }],
