@@ -1,0 +1,172 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetCapabilityCache } from '@/api/client';
+import { apiSettings } from '@/api/settings';
+import * as context from '@/st/context';
+import type { STContext, STMessage } from '@/st/context';
+import { memory } from '../store';
+import { createEmptyMemory } from '../types';
+import { parseResponse, rewriteQuery } from './rewrite';
+
+const msg = (isUser: boolean, mes: string): STMessage => ({
+  name: isUser ? '林舟' : '艾琳',
+  is_user: isUser,
+  is_system: false,
+  mes,
+});
+
+describe('query rewrite:parseResponse', () => {
+  it('优先解析 JSON 格式并去重清洗', () => {
+    expect(
+      parseResponse(
+        JSON.stringify({
+          intent: '林舟追问地下金库钥匙的下落。',
+          queries: ['林舟 地下金库 钥匙', '林舟 地下金库 钥匙', '艾琳 档案室 交接'],
+        }),
+      ),
+    ).toEqual({
+      intent: '林舟追问地下金库钥匙的下落。',
+      queries: ['林舟 地下金库 钥匙', '艾琳 档案室 交接'],
+    });
+  });
+
+  it('兼容旧版 INTENT/Q 文本行并剥离 <think> 块', () => {
+    const raw = [
+      '<think>INTENT: 干扰文本\nQ1: 干扰查询</think>',
+      'INTENT: 两人核对旧档案中的秘密约定。',
+      '1. Q1: 档案室 秘密约定',
+      '- Q2: 艾琳 黄铜钥匙',
+    ].join('\n');
+    expect(parseResponse(raw)).toEqual({
+      intent: '两人核对旧档案中的秘密约定。',
+      queries: ['档案室 秘密约定', '艾琳 黄铜钥匙'],
+    });
+  });
+});
+
+describe('query rewrite:response_format 自动降级与能力缓存', () => {
+  const originalMode = apiSettings.structuredOutputMode;
+  const originalVector = JSON.parse(JSON.stringify(apiSettings.vector));
+
+  beforeEach(() => {
+    resetCapabilityCache();
+    Object.assign(memory, createEmptyMemory());
+    apiSettings.structuredOutputMode = 'auto';
+    apiSettings.vector.embedding.url = 'https://vec.example.com/v1';
+    apiSettings.vector.embedding.key = 'sk-vec';
+    apiSettings.vector.queryRewrite = {
+      url: '',
+      key: '',
+      model: 'rewrite-model',
+      timeoutSec: 30,
+      retries: 0,
+    };
+    vi.spyOn(context, 'getContext').mockReturnValue({
+      chat: [msg(true, '钥匙放哪了?'), msg(false, '就在档案室的抽屉里。')],
+      name1: '林舟',
+      name2: '艾琳',
+      getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+    } as unknown as STContext);
+  });
+
+  afterEach(() => {
+    resetCapabilityCache();
+    apiSettings.structuredOutputMode = originalMode;
+    Object.assign(apiSettings.vector, originalVector);
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('json_schema 正常路径:在 custom_include_body 透传 response_format 且保持开头唯一 system', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                intent: '林舟询问钥匙存放位置,艾琳告知在档案室抽屉里。',
+                queries: ['档案室 抽屉 钥匙', '林舟 艾琳 钥匙下落'],
+              }),
+            },
+          },
+        ],
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await rewriteQuery();
+    expect(res).toEqual({
+      intent: '林舟询问钥匙存放位置,艾琳告知在档案室抽屉里。',
+      queries: ['档案室 抽屉 钥匙', '林舟 艾琳 钥匙下落'],
+    });
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const body = JSON.parse(fetchMock.mock.calls[0][1]?.body as string);
+    const extra = JSON.parse(body.custom_include_body as string);
+    expect(extra.enable_thinking).toBe(false);
+    expect(extra.response_format.type).toBe('json_schema');
+    // system 仍仅在 index 0,中间不插 system
+    expect(body.messages.filter((m: { role: string }) => m.role === 'system')).toHaveLength(1);
+    expect(body.messages[0].role).toBe('system');
+    expect(body.messages.at(-1).role).toBe('user');
+    expect(body.messages.at(-1).content).toContain('【JSON 格式约束】');
+  });
+
+  it('400 拒 json_schema、ST 200 error 拒 json_object 时自动降级到纯文本并缓存', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      // 第 1 次 rewriteQuery:json_schema → 400
+      .mockResolvedValueOnce(new Response('response_format json_schema is not supported', { status: 400 }))
+      // 第 1 次 rewriteQuery:json_object → ST 代理 200 包装上游错误
+      .mockResolvedValueOnce(
+        Response.json({ error: { message: 'This model does not support response_format json_object' } }),
+      )
+      // 第 1 次 rewriteQuery:text → 成功
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [{ message: { content: 'INTENT: 寻找钥匙位置\nQ1: 档案室 钥匙' } }],
+        }),
+      )
+      // 第 2 次 rewriteQuery:直接跳过 json_schema 和 json_object,零 400
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [{ message: { content: 'INTENT: 第二次查询\nQ1: 抽屉 钥匙' } }],
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const r1 = await rewriteQuery();
+    const r2 = await rewriteQuery();
+
+    expect(r1).toEqual({ intent: '寻找钥匙位置', queries: ['档案室 钥匙'] });
+    expect(r2).toEqual({ intent: '第二次查询', queries: ['抽屉 钥匙'] });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+
+    const extra0 = JSON.parse(JSON.parse(fetchMock.mock.calls[0][1]?.body as string).custom_include_body);
+    const extra1 = JSON.parse(JSON.parse(fetchMock.mock.calls[1][1]?.body as string).custom_include_body);
+    const body2 = JSON.parse(fetchMock.mock.calls[2][1]?.body as string);
+    const extra2 = JSON.parse(body2.custom_include_body);
+    const extra3 = JSON.parse(JSON.parse(fetchMock.mock.calls[3][1]?.body as string).custom_include_body);
+
+    expect(extra0.response_format.type).toBe('json_schema');
+    expect(extra1.response_format).toEqual({ type: 'json_object' });
+    expect(extra2).toEqual({ enable_thinking: false });
+    expect(body2.messages.at(-1).content).not.toContain('【JSON 格式约束】');
+    expect(extra3).toEqual({ enable_thinking: false });
+  });
+
+  it('structuredOutputMode=off 时直接走传统文本协议', async () => {
+    apiSettings.structuredOutputMode = 'off';
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({
+        choices: [{ message: { content: 'INTENT: 旧协议\nQ1: 钥匙' } }],
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await rewriteQuery();
+    expect(res).toEqual({ intent: '旧协议', queries: ['钥匙'] });
+    const body = JSON.parse(fetchMock.mock.calls[0][1]?.body as string);
+    expect(JSON.parse(body.custom_include_body)).toEqual({ enable_thinking: false });
+    expect(body.messages.at(-1).content).not.toContain('【JSON 格式约束】');
+  });
+});

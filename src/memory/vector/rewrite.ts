@@ -15,12 +15,24 @@
 
 import type { STMessage } from '@/st/context';
 import { getContext } from '@/st/context';
-import { GENERATE_URL } from '@/api/client';
+import {
+  ApiError,
+  GENERATE_URL,
+  isCapabilityUnsupported,
+  isProtocolUnsupportedError,
+  markCapabilityUnsupported,
+} from '@/api/client';
 import { apiSettings, resolveVectorModel } from '@/api/settings';
-import { deriveMemory, getLeaf, leafValid } from '../apply';
+import { deriveMemory, leafValid } from '../apply';
 import { resolveKeepStart } from '../engine';
 import { renderHistoryNodes, selectHistoryNodesBefore } from '../inject';
 import { fmtItems, fmtNpcs, fmtPlans, fmtProtagonist, JAILBREAK_PROMPT, QUERY_REWRITE_SYSTEM, QUERY_REWRITE_TAIL } from '../prompts';
+import {
+  JSON_OBJECT_RESPONSE_FORMAT,
+  parseQueryRewriteJson,
+  QUERY_REWRITE_JSON_DIRECTIVE,
+  QUERY_REWRITE_RESPONSE_FORMAT,
+} from '../structured';
 import { memory } from '../store';
 import { cleanBody } from '../timeTag';
 import { fetchWithTimeoutRetry } from './embed';
@@ -158,8 +170,15 @@ function chatBaseUrl(rawUrl: string): string {
     .replace(/\/chat\/completions$/i, '');
 }
 
-/** 解析 INTENT + 多行 Q(对齐 Horae:去前缀符号、去重、限长) */
-function parseResponse(text: string): RewriteResult {
+/** 解析 JSON({"intent","queries"})或 INTENT + 多行 Q(优先 JSON,失败回退行解析) */
+export function parseResponse(text: string): RewriteResult {
+  const fromJson = parseQueryRewriteJson(text, {
+    maxQueries: MAX_QUERIES,
+    maxIntentLen: MAX_INTENT_LEN,
+    maxQueryLen: MAX_QUERY_LEN,
+  });
+  if (fromJson && fromJson.queries.length > 0) return fromJson;
+
   const lines = String(text || '')
     .replace(/\r\n?/g, '\n')
     .replace(/\\n/g, '\n')
@@ -208,6 +227,7 @@ function sanitize(text: string, maxLen = MAX_QUERY_LEN): string {
 /**
  * 执行查询重写。queryRewrite 端点未配 model 时抛错(调用方降级)。
  * 与副 API 一样走 ST 服务端转发(无跨域问题);渠道地址/密钥可留空复用 embedding。
+ * 开启格式约束时自动走 json_schema → json_object → text 降级链,端点不支持即记入会话缓存。
  */
 export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult> {
   const ep = resolveVectorModel('queryRewrite');
@@ -219,47 +239,92 @@ export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult>
   const chat = ctx?.chat ?? [];
   if (!ctx || !chat.length) throw new Error('无对话上下文可重写');
 
-  const messages = buildMessages(chat);
+  const baseMessages = buildMessages(chat);
+  const tiers: Array<'jsonSchema' | 'jsonObject' | 'text'> =
+    apiSettings.structuredOutputMode !== 'off' ? ['jsonSchema', 'jsonObject', 'text'] : ['text'];
 
-  const resp = await fetchWithTimeoutRetry(
-    GENERATE_URL,
-    {
-      method: 'POST',
-      headers: ctx.getRequestHeaders(),
-      body: JSON.stringify({
-        // 走 custom 源:openai 源只转发白名单字段,enable_thinking 会被 ST 丢掉;custom_include_body 原样并进上游请求体。
-        // custom 源不读 proxy_password,密钥靠 custom_include_headers 注入(覆盖 ST 自存的 Custom 密钥),
-        // 且一律 JSON.stringify 生成防 YAML 静默解析失败——两点详见 api/client.ts 的 buildRequestBody。
-        chat_completion_source: 'custom',
-        custom_url: baseUrl,
-        custom_include_headers: JSON.stringify({ Authorization: `Bearer ${ep.key || ''}` }),
-        // 对齐 Horae:低温更服从格式;enable_thinking:false 关思维链——
-        // 国产模型(Qwen3/GLM 等)默认开思维链会先吐 <think> 推理,冲乱 INTENT/Q 行格式导致解析失败。
-        custom_include_body: JSON.stringify({ enable_thinking: false }),
-        model: ep.model,
-        messages,
-        temperature: 0.1,
-        top_p: 0.8,
-        max_tokens: apiSettings.vector.queryRewriteMaxTokens,
-        stream: false,
-        // 防第三方 fetch 拦截器劫持 /generate 请求,同 buildRequestBody;ST 只在带 tools 时才转发它,到不了上游
-        tool_choice: 'none',
-      }),
-    },
-    { timeoutSec: ep.timeoutSec, retries: ep.retries, label: 'Query 重写', externalSignal: signal },
-  );
-  if (!resp.ok) {
-    const t = await resp.text().catch(() => '');
-    throw new Error(`Query 重写 API ${resp.status}: ${t.slice(0, 200)}`);
+  for (const tier of tiers) {
+    if (tier !== 'text' && isCapabilityUnsupported(baseUrl, ep.model, tier)) continue;
+
+    // 保持「开头唯一 system + 末尾 user」布局:JSON 约束拼到末尾 user 消息,兼容拒绝中间 system 的向量端点。
+    const reqMessages: ChatMsg[] =
+      tier === 'text'
+        ? baseMessages
+        : baseMessages.map((msg, idx) =>
+            idx === baseMessages.length - 1
+              ? { ...msg, content: `${msg.content}\n\n${QUERY_REWRITE_JSON_DIRECTIVE}` }
+              : msg,
+          );
+
+    const extraBody: Record<string, unknown> = { enable_thinking: false };
+    if (tier === 'jsonSchema') extraBody.response_format = QUERY_REWRITE_RESPONSE_FORMAT;
+    else if (tier === 'jsonObject') extraBody.response_format = JSON_OBJECT_RESPONSE_FORMAT;
+
+    const resp = await fetchWithTimeoutRetry(
+      GENERATE_URL,
+      {
+        method: 'POST',
+        headers: ctx.getRequestHeaders(),
+        body: JSON.stringify({
+          // 走 custom 源:openai 源只转发白名单字段,enable_thinking/response_format 会被 ST 丢掉;custom_include_body 原样并进上游请求体。
+          // custom 源不读 proxy_password,密钥靠 custom_include_headers 注入(覆盖 ST 自存的 Custom 密钥),
+          // 且一律 JSON.stringify 生成防 YAML 静默解析失败——两点详见 api/client.ts 的 buildRequestBody。
+          chat_completion_source: 'custom',
+          custom_url: baseUrl,
+          custom_include_headers: JSON.stringify({ Authorization: `Bearer ${ep.key || ''}` }),
+          // 对齐 Horae:低温更服从格式;enable_thinking:false 关思维链——
+          // 国产模型(Qwen3/GLM 等)默认开思维链会先吐 <think> 推理,冲乱输出格式导致解析失败。
+          custom_include_body: JSON.stringify(extraBody),
+          model: ep.model,
+          messages: reqMessages,
+          temperature: 0.1,
+          top_p: 0.8,
+          max_tokens: apiSettings.vector.queryRewriteMaxTokens,
+          stream: false,
+          // 防第三方 fetch 拦截器劫持 /generate 请求,同 buildRequestBody;ST 只在带 tools 时才转发它,到不了上游
+          tool_choice: 'none',
+        }),
+      },
+      { timeoutSec: ep.timeoutSec, retries: ep.retries, label: 'Query 重写', externalSignal: signal },
+    );
+
+    if (!resp.ok) {
+      const t = await resp.text().catch(() => '');
+      const err = new ApiError(`Query 重写 API ${resp.status}: ${t.slice(0, 200)}`, resp.status);
+      if (tier !== 'text' && isProtocolUnsupportedError(err, tier)) {
+        markCapabilityUnsupported(baseUrl, ep.model, tier);
+        console.warn(`[柏宝书] Query 重写端点不支持 ${tier} 协议,本次会话自动降级:`, err.message);
+        continue;
+      }
+      throw err;
+    }
+
+    const json = await resp.json();
+    // ST 把上游报错包成 200 + { error }:上游 5xx/429 因此不再触发自动重试(超时/网络异常照旧重试)
+    if (json?.error) {
+      const errMsg =
+        typeof json.error === 'string'
+          ? json.error
+          : typeof json.error?.message === 'string'
+            ? json.error.message
+            : '未知错误';
+      const err = new ApiError(`Query 重写 API 错误:${errMsg}`);
+      if (tier !== 'text' && isProtocolUnsupportedError(err, tier)) {
+        markCapabilityUnsupported(baseUrl, ep.model, tier);
+        console.warn(`[柏宝书] Query 重写端点不支持 ${tier} 协议,本次会话自动降级:`, err.message);
+        continue;
+      }
+      throw err;
+    }
+
+    const content = json?.choices?.[0]?.message?.content;
+    const raw = typeof content === 'string' ? content : '';
+    if (!raw.trim()) throw new Error('Query 重写返回空内容');
+
+    const parsed = parseResponse(raw);
+    if (!parsed.queries.length) throw new Error('Query 重写未解析出任何检索 query');
+    return parsed;
   }
-  const json = await resp.json();
-  // ST 把上游报错包成 200 + { error }:上游 5xx/429 因此不再触发自动重试(超时/网络异常照旧重试)
-  if (json?.error) throw new Error(`Query 重写 API 错误:${json.error.message || '未知错误'}`);
-  const content = json?.choices?.[0]?.message?.content;
-  const raw = typeof content === 'string' ? content : '';
-  if (!raw.trim()) throw new Error('Query 重写返回空内容');
 
-  const parsed = parseResponse(raw);
-  if (!parsed.queries.length) throw new Error('Query 重写未解析出任何检索 query');
-  return parsed;
+  throw new Error('Query 重写失败:无可用协议档位');
 }

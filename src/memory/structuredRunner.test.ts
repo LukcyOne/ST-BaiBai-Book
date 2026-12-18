@@ -1,0 +1,415 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as client from '@/api/client';
+import { ApiError, resetCapabilityCache } from '@/api/client';
+import * as settings from '@/api/settings';
+import type { ApiChannel } from '@/api/settings';
+import * as context from '@/st/context';
+import type { STContext, STMessage } from '@/st/context';
+import * as notices from '@/st/toast';
+import { batchBackfill, checkResummary, currentSummaryPromise, summarizeFloor } from './engine';
+import { memory } from './store';
+import { createEmptyMemory, type LeafExtra } from './types';
+
+const secondaryChannel: ApiChannel = {
+  id: 'ch_sec',
+  name: '副通道',
+  url: 'https://sec.example.com',
+  key: 'sk-sec',
+  model: 'sec-model-1',
+  temperature: 0.7,
+  maxTokens: 4096,
+  timeoutSec: 60,
+  stream: false,
+  excludeParams: [],
+  reasoningEffort: '',
+};
+
+const msg = (isUser = false, overrides: Partial<STMessage> = {}): STMessage => ({
+  name: isUser ? '林舟' : '艾琳',
+  is_user: isUser,
+  is_system: false,
+  mes: isUser ? '我们去档案室看看。' : '艾琳递给林舟一把黄铜钥匙。',
+  ...overrides,
+});
+
+function useChat(chat: STMessage[]) {
+  vi.spyOn(context, 'getContext').mockReturnValue({
+    chat,
+    name1: '林舟',
+    name2: '艾琳',
+    getCurrentChatId: () => 'structured-runner-test',
+    getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+  } as unknown as STContext);
+}
+
+describe('structuredRunner 与 engine 集成', () => {
+  const originalPrompts = { ...settings.apiSettings.prompts };
+  const originalSettings = {
+    structuredOutputMode: settings.apiSettings.structuredOutputMode,
+    summaryMaxRetries: settings.apiSettings.summaryMaxRetries,
+    leafBatchThreshold: settings.apiSettings.leafBatchThreshold,
+    leafKeepRecent: settings.apiSettings.leafKeepRecent,
+    batchMaxFloors: settings.apiSettings.batchMaxFloors,
+    batchMaxChars: settings.apiSettings.batchMaxChars,
+  };
+
+  beforeEach(() => {
+    resetCapabilityCache();
+    Object.assign(memory, createEmptyMemory());
+    Object.assign(settings.apiSettings.prompts, { summary: '', resummary: '', resummary2: '' });
+    Object.assign(settings.apiSettings, {
+      structuredOutputMode: 'auto',
+      summaryMaxRetries: 1,
+      leafBatchThreshold: 0,
+      leafKeepRecent: 0,
+      batchMaxFloors: 2,
+      batchMaxChars: 10000,
+    });
+    vi.spyOn(settings, 'engineActiveHere').mockReturnValue(true);
+    vi.spyOn(settings, 'getChannelForTask').mockReturnValue(secondaryChannel);
+    vi.spyOn(context, 'getCheckWorldInfo').mockResolvedValue(null);
+    vi.spyOn(notices, 'toast').mockImplementation(() => {});
+  });
+
+  afterEach(async () => {
+    await currentSummaryPromise();
+    resetCapabilityCache();
+    Object.assign(settings.apiSettings.prompts, originalPrompts);
+    Object.assign(settings.apiSettings, originalSettings);
+    vi.restoreAllMocks();
+  });
+
+  it('单楼摘要(独立副 API):1 次并行工具调用写入叶子与派生状态', async () => {
+    const chat = [msg(true), msg(false)];
+    useChat(chat);
+
+    const spy = vi.spyOn(client, 'requestCompletionResult').mockResolvedValue({
+      content: '<thinking>核对物品与人物</thinking>',
+      finishReason: 'tool_calls',
+      toolCalls: [
+        {
+          id: 'tc_sum',
+          type: 'function',
+          function: {
+            name: 'record_summary',
+            arguments: JSON.stringify({
+              summary: '艾琳在档案室把黄铜钥匙交给林舟。',
+              timeStart: '2026/9/10 10:00',
+              timeEnd: '2026/9/10 10:05',
+              location: '档案室',
+              locationPath: ['档案室'],
+            }),
+          },
+        },
+        {
+          id: 'tc_item',
+          type: 'function',
+          function: {
+            name: 'update_items',
+            arguments: JSON.stringify({ add: [{ name: '黄铜钥匙', qty: 1, desc: '档案室金库钥匙', carried: true }] }),
+          },
+        },
+        {
+          id: 'tc_npc',
+          type: 'function',
+          function: {
+            name: 'update_npcs',
+            arguments: JSON.stringify({
+              add: [{ name: '艾琳', title: '档案管理员', location: '档案室', affinityInner: 1 }],
+            }),
+          },
+        },
+      ],
+    });
+
+    await summarizeFloor(1);
+
+    expect(spy).toHaveBeenCalledOnce();
+    const [, sentMsgs, opts] = spy.mock.calls[0];
+    expect(opts?.protocol?.tools?.map(t => t.function.name)).toContain('record_summary');
+    expect(opts?.protocol?.parallelToolCalls).toBe(true);
+    expect(sentMsgs.at(-1)).toMatchObject({ role: 'system', content: expect.stringContaining('【工具提交协议') });
+
+    expect(chat[1].extra?.bbs_leaf?.text).toBe('艾琳在档案室把黄铜钥匙交给林舟。');
+    expect(memory.items).toEqual([expect.objectContaining({ name: '黄铜钥匙', qty: 1 })]);
+    expect(memory.npcs).toEqual([expect.objectContaining({ name: '艾琳', title: '档案管理员', affinityInner: 1 })]);
+  });
+
+  it('单楼摘要(工具局部修复):仅回传失败工具报错并合并两轮域结果', async () => {
+    const seedLeaf: LeafExtra = {
+      id: 'leaf-seed',
+      text: '约定去档案室取钥匙。',
+      delta: { plans: { add: [{ kind: 'plan', content: '拿到黄铜钥匙' }] } },
+      timeStart: '2026/9/10 09:00',
+      timeEnd: '2026/9/10 09:30',
+      createdAt: 1,
+      swipe: 0,
+      v: 1,
+    };
+    const chat = [msg(false, { extra: { bbs_leaf: seedLeaf } }), msg(true), msg(false)];
+    useChat(chat);
+
+    const spy = vi
+      .spyOn(client, 'requestCompletionResult')
+      .mockResolvedValueOnce({
+        content: '<thinking>核对完成</thinking>',
+        toolCalls: [
+          {
+            id: 'tc_sum',
+            type: 'function',
+            function: {
+              name: 'record_summary',
+              arguments: JSON.stringify({
+                summary: '林舟拿到黄铜钥匙,原计划了结。',
+                timeStart: '2026/9/10 10:00',
+                timeEnd: '2026/9/10 10:05',
+              }),
+            },
+          },
+          {
+            id: 'tc_item',
+            type: 'function',
+            function: {
+              name: 'update_items',
+              arguments: JSON.stringify({ add: [{ name: '黄铜钥匙', qty: 1 }] }),
+            },
+          },
+          {
+            id: 'tc_plan_bad',
+            type: 'function',
+            function: {
+              name: 'update_plans',
+              arguments: JSON.stringify({ resolve: [{ id: 'p99', outcome: 'done' }] }),
+            },
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_plan_fixed',
+            type: 'function',
+            function: {
+              name: 'update_plans',
+              arguments: JSON.stringify({ resolve: [{ id: 'p1', outcome: 'done', reason: '已取到钥匙' }] }),
+            },
+          },
+        ],
+      });
+
+    await summarizeFloor(2);
+
+    expect(spy).toHaveBeenCalledTimes(2);
+    const secondMsgs = spy.mock.calls[1][1];
+    const toolReplies = secondMsgs.filter(m => m.role === 'tool');
+    expect(toolReplies).toHaveLength(3);
+    expect(toolReplies[0]).toMatchObject({ role: 'tool', tool_call_id: 'tc_sum', content: '{"ok":true}' });
+    expect(toolReplies[1]).toMatchObject({ role: 'tool', tool_call_id: 'tc_item', content: '{"ok":true}' });
+    expect(toolReplies[2]).toMatchObject({ role: 'tool', tool_call_id: 'tc_plan_bad' });
+    if (toolReplies[2].role === 'tool') {
+      expect(JSON.parse(toolReplies[2].content)).toMatchObject({ ok: false });
+      expect(toolReplies[2].content).toContain('p1..p1');
+    }
+
+    expect(chat[2].extra?.bbs_leaf?.text).toBe('林舟拿到黄铜钥匙,原计划了结。');
+    expect(memory.items).toEqual([expect.objectContaining({ name: '黄铜钥匙', qty: 1 })]);
+    expect(memory.plans[0]).toMatchObject({ content: '拿到黄铜钥匙', status: 'resolved', outcome: 'done' });
+  });
+
+  it('400 拒绝 tools 后立即降级 json_object 并缓存能力,下一楼零浪费请求', async () => {
+    const chat = [msg(true), msg(false), msg(true), msg(false, { mes: '两人继续翻看卷宗。' })];
+    useChat(chat);
+
+    const spy = vi
+      .spyOn(client, 'requestCompletionResult')
+      .mockRejectedValueOnce(new ApiError('副 API 请求失败 (400): tools is not supported for this model', 400))
+      .mockResolvedValueOnce({
+        content: JSON.stringify({
+          summary: '第一楼降级 JSON 成功。',
+          timeStart: '2026/9/10 10:00',
+          timeEnd: '2026/9/10 10:05',
+        }),
+        toolCalls: [],
+      })
+      .mockResolvedValueOnce({
+        content: JSON.stringify({
+          summary: '第二楼直接走 json_object。',
+          timeStart: '2026/9/10 10:05',
+          timeEnd: '2026/9/10 10:10',
+        }),
+        toolCalls: [],
+      });
+
+    await summarizeFloor(1);
+    await summarizeFloor(3);
+
+    expect(spy).toHaveBeenCalledTimes(3);
+    // 调用 1:尝试 tools → 400
+    expect(spy.mock.calls[0][2]?.protocol?.tools?.length).toBeGreaterThan(0);
+    // 调用 2:同楼立刻降级 json_object → 成功
+    expect(spy.mock.calls[1][2]?.protocol?.responseFormat).toEqual({ type: 'json_object' });
+    // 调用 3:下一楼直接跳过 tools 走 json_object
+    expect(spy.mock.calls[2][2]?.protocol?.tools).toBeUndefined();
+    expect(spy.mock.calls[2][2]?.protocol?.responseFormat).toEqual({ type: 'json_object' });
+    expect(chat[1].extra?.bbs_leaf?.text).toBe('第一楼降级 JSON 成功。');
+    expect(chat[3].extra?.bbs_leaf?.text).toBe('第二楼直接走 json_object。');
+  });
+
+  it('总结与批量补摘支持 json_schema → json_object → text 自动降级并缓存', async () => {
+    settings.apiSettings.leafBatchThreshold = 2;
+    const makeLeaf = (id: string, idx: number): LeafExtra => ({
+      id,
+      text: `第 ${idx} 楼摘要。`,
+      delta: {},
+      timeStart: `2026/9/10 10:0${idx}`,
+      timeEnd: `2026/9/10 10:1${idx}`,
+      createdAt: idx,
+      swipe: 0,
+      v: 1,
+    });
+    const chat = [
+      msg(false, { extra: { bbs_leaf: makeLeaf('lf-1', 1) } }),
+      msg(false, { extra: { bbs_leaf: makeLeaf('lf-2', 2) } }),
+    ];
+    useChat(chat);
+
+    const resSpy = vi
+      .spyOn(client, 'requestCompletionResult')
+      .mockRejectedValueOnce(new ApiError('副 API 请求失败 (400): json_schema is not supported', 400))
+      .mockRejectedValueOnce(new ApiError('副 API 请求失败 (400): response_format json_object not supported', 400));
+    const textSpy = vi
+      .spyOn(client, 'requestCompletion')
+      .mockResolvedValueOnce(JSON.stringify({ summary: '降级纯文本总结成功。' }));
+
+    expect(await checkResummary()).toBe(1);
+    expect(resSpy).toHaveBeenCalledTimes(2);
+    expect(resSpy.mock.calls[0][2]?.protocol?.responseFormat?.type).toBe('json_schema');
+    expect(resSpy.mock.calls[1][2]?.protocol?.responseFormat).toEqual({ type: 'json_object' });
+    expect(textSpy).toHaveBeenCalledOnce();
+    expect(memory.summaries[0]?.text).toBe('降级纯文本总结成功。');
+
+    // 同一渠道随后跑批量补摘:因为 jsonSchema 与 jsonObject 已被记为不支持,直接走 text(零 400 浪费)
+    const batchChat = [msg(true), msg(false), msg(true), msg(false, { mes: '第二段回复。' })];
+    useChat(batchChat);
+    textSpy.mockResolvedValueOnce(
+      JSON.stringify({
+        floors: [
+          { n: 1, summary: '批量一楼。', timeStart: '2026/9/10 11:00', timeEnd: '2026/9/10 11:05' },
+          { n: 2, summary: '批量二楼。', timeStart: '2026/9/10 11:05', timeEnd: '2026/9/10 11:10' },
+        ],
+      }),
+    );
+
+    const batchRes = await batchBackfill({ floors: [1, 3] });
+    expect(batchRes).toMatchObject({ done: 2, total: 2 });
+    // resSpy 未再增加任何调用,证明能力缓存命中
+    expect(resSpy).toHaveBeenCalledTimes(2);
+    expect(batchChat[1].extra?.bbs_leaf?.text).toBe('批量一楼。');
+    expect(batchChat[3].extra?.bbs_leaf?.text).toBe('批量二楼。');
+  });
+
+  it('自定义摘要模板跳过 tools 直接使用 json_object', async () => {
+    settings.apiSettings.prompts.summary = 'CUSTOM {{content}}';
+    const chat = [msg(false)];
+    useChat(chat);
+
+    const spy = vi.spyOn(client, 'requestCompletionResult').mockResolvedValue({
+      content: JSON.stringify({
+        summary: '自定义模板 JSON 摘要。',
+        timeStart: '2026/9/10 10:00',
+        timeEnd: '2026/9/10 10:05',
+      }),
+      toolCalls: [],
+    });
+
+    await summarizeFloor(0);
+
+    expect(spy).toHaveBeenCalledOnce();
+    expect(spy.mock.calls[0][2]?.protocol?.tools).toBeUndefined();
+    expect(spy.mock.calls[0][2]?.protocol?.responseFormat).toEqual({ type: 'json_object' });
+    expect(chat[0].extra?.bbs_leaf?.text).toBe('自定义模板 JSON 摘要。');
+  });
+
+  it('structuredOutputMode=off 走纯文本路径并在校验失败时触发定向文本修复', async () => {
+    settings.apiSettings.structuredOutputMode = 'off';
+    const chat = [msg(false)];
+    useChat(chat);
+
+    const resSpy = vi.spyOn(client, 'requestCompletionResult');
+    const textSpy = vi
+      .spyOn(client, 'requestCompletion')
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          summary: '初次摘要',
+          timeStart: '2026/9/10 10:00',
+          timeEnd: '2026/9/10 10:05',
+          npcs: { update: [{ name: '艾琳', affinityInner: 99 }] },
+        }),
+      )
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          summary: '修复后摘要',
+          timeStart: '2026/9/10 10:00',
+          timeEnd: '2026/9/10 10:05',
+          npcs: { add: [{ name: '艾琳', affinityInner: 2 }] },
+        }),
+      );
+
+    await summarizeFloor(0);
+
+    expect(resSpy).not.toHaveBeenCalled();
+    expect(textSpy).toHaveBeenCalledTimes(2);
+    const repairMsg = textSpy.mock.calls[1][1].at(-1);
+    expect(repairMsg?.role).toBe('user');
+    expect(repairMsg?.content).toContain('npcs.update[0].affinityInner');
+    expect(chat[0].extra?.bbs_leaf?.text).toBe('修复后摘要');
+    expect(memory.npcs[0]?.affinityInner).toBe(2);
+  });
+
+  it('summaryMaxRetries=0 且部分域失败时保留合法 summary 与已通过域保底落盘', async () => {
+    settings.apiSettings.summaryMaxRetries = 0;
+    const chat = [msg(false)];
+    useChat(chat);
+
+    vi.spyOn(client, 'requestCompletionResult').mockResolvedValueOnce({
+      content: '',
+      toolCalls: [
+        {
+          id: 'tc_sum',
+          type: 'function',
+          function: {
+            name: 'record_summary',
+            arguments: JSON.stringify({
+              summary: '保底落盘摘要。',
+              timeStart: '2026/9/10 10:00',
+              timeEnd: '2026/9/10 10:05',
+            }),
+          },
+        },
+        {
+          id: 'tc_item',
+          type: 'function',
+          function: {
+            name: 'update_items',
+            arguments: JSON.stringify({ add: [{ name: '通行证', qty: 1 }] }),
+          },
+        },
+        {
+          id: 'tc_plan_bad',
+          type: 'function',
+          function: {
+            name: 'update_plans',
+            arguments: JSON.stringify({ resolve: [{ id: 'p99', outcome: 'done' }] }),
+          },
+        },
+      ],
+    });
+
+    await summarizeFloor(0);
+
+    expect(chat[0].extra?.bbs_leaf?.text).toBe('保底落盘摘要。');
+    expect(memory.items).toEqual([expect.objectContaining({ name: '通行证', qty: 1 })]);
+    expect(chat[0].extra?.bbs_leaf?.delta.plans).toBeUndefined();
+  });
+});
