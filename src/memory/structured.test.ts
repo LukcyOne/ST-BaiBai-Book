@@ -1,0 +1,389 @@
+import { describe, expect, it } from 'vitest';
+import type { ToolCall } from '@/api/client';
+import {
+  BATCH_SUMMARY_RESPONSE_FORMAT,
+  buildSummaryToolDirective,
+  buildSummaryTools,
+  buildTextRepairMessage,
+  buildToolRepairMessages,
+  JSON_MODE_DIRECTIVE,
+  mergeAndValidateSummaryToolCalls,
+  mergeSummaryDeltas,
+  parseQueryRewriteJson,
+  QUERY_REWRITE_JSON_DIRECTIVE,
+  QUERY_REWRITE_RESPONSE_FORMAT,
+  RESUMMARY_RESPONSE_FORMAT,
+  SUMMARY_TOOL_NAMES,
+  validateBatchFloors,
+  validateResummary,
+  validateSummaryDelta,
+  type SummaryValidationContext,
+} from './structured';
+
+const baseCtx: SummaryValidationContext = {
+  hasTimeTags: false,
+  openPlanCount: 2,
+  lifeDetailCount: 2,
+  knowledgeCount: 2,
+  includeKnowledge: true,
+  includeVars: true,
+};
+
+function toolCall(id: string, name: string, args: unknown): ToolCall {
+  return {
+    id,
+    type: 'function',
+    function: {
+      name,
+      arguments: typeof args === 'string' ? args : JSON.stringify(args),
+    },
+  };
+}
+
+describe('buildSummaryTools 与固定 ResponseFormat', () => {
+  it('按开关精确控制 record_summary 时间字段、update_knowledge 与 update_vars', () => {
+    const full = buildSummaryTools({ hasTimeTags: false, includeKnowledge: true, includeVars: true });
+    expect(full.map(t => t.function.name)).toEqual([...SUMMARY_TOOL_NAMES]);
+    const recFull = full.find(t => t.function.name === 'record_summary')!;
+    expect((recFull.function.parameters.required as string[])).toEqual(['summary', 'timeStart', 'timeEnd']);
+    expect(recFull.function.parameters.properties).toHaveProperty('timeStart');
+    expect(recFull.function.parameters.properties).toHaveProperty('timeEnd');
+
+    const minimal = buildSummaryTools({ hasTimeTags: true, includeKnowledge: false, includeVars: false });
+    expect(minimal.map(t => t.function.name)).not.toContain('update_knowledge');
+    expect(minimal.map(t => t.function.name)).not.toContain('update_vars');
+    const recMin = minimal.find(t => t.function.name === 'record_summary')!;
+    expect((recMin.function.parameters.required as string[])).toEqual(['summary']);
+    expect(recMin.function.parameters.properties).not.toHaveProperty('timeStart');
+    expect(recMin.function.parameters.properties).not.toHaveProperty('timeEnd');
+  });
+
+  it('稀疏域工具不启用 strict:true,且 update_life_details 不暴露 tier', () => {
+    const tools = buildSummaryTools({ hasTimeTags: false, includeKnowledge: true, includeVars: true });
+    for (const tool of tools) {
+      expect(tool.function.strict).toBeUndefined();
+    }
+    const life = tools.find(t => t.function.name === 'update_life_details')!;
+    const props = life.function.parameters.properties as Record<string, { items?: { properties?: Record<string, unknown> } }>;
+    expect(props.update.items?.properties).not.toHaveProperty('tier');
+    expect(props.add.items?.properties).not.toHaveProperty('tier');
+  });
+
+  it('固定形状 schema 均启用 strict:true 且 batch 不带 minItems/maxItems', () => {
+    for (const fmt of [RESUMMARY_RESPONSE_FORMAT, BATCH_SUMMARY_RESPONSE_FORMAT, QUERY_REWRITE_RESPONSE_FORMAT]) {
+      expect(fmt.type).toBe('json_schema');
+      if (fmt.type === 'json_schema') {
+        expect(fmt.json_schema.strict).toBe(true);
+        expect(fmt.json_schema.schema.additionalProperties).toBe(false);
+      }
+    }
+    if (BATCH_SUMMARY_RESPONSE_FORMAT.type === 'json_schema') {
+      const floorsSchema = (BATCH_SUMMARY_RESPONSE_FORMAT.json_schema.schema.properties as Record<string, Record<string, unknown>>).floors;
+      expect(floorsSchema).not.toHaveProperty('minItems');
+      expect(floorsSchema).not.toHaveProperty('maxItems');
+    }
+    // JSON 模式指令须显式含 "JSON" 字样,避免 OpenAI/DeepSeek json_object 400
+    expect(JSON_MODE_DIRECTIVE).toContain('JSON');
+    expect(QUERY_REWRITE_JSON_DIRECTIVE).toContain('JSON');
+    expect(buildSummaryToolDirective(false)).toContain('timeStart');
+    expect(buildSummaryToolDirective(true)).toContain('无需传 timeStart/timeEnd');
+  });
+});
+
+describe('mergeAndValidateSummaryToolCalls:并行域工具归并', () => {
+  it('正确合并并行调用的全部 10 个域工具,并支持 valueJson 与重复域调用叠加', () => {
+    const calls: ToolCall[] = [
+      toolCall('tc1', 'record_summary', {
+        summary: '林舟在档案室从艾琳手里接过黄铜钥匙。',
+        timeStart: '2026/9/10 09:00',
+        timeEnd: '2026/9/10 09:15',
+        location: '档案室',
+        locationPath: ['王都', '档案室'],
+      }),
+      toolCall('tc2', 'update_scene_focus', {
+        situation: '林舟与艾琳在档案室核对卷宗。',
+        participants: ['林舟', '艾琳'],
+        pendingBeat: '准备前往地下金库。',
+      }),
+      toolCall('tc3', 'update_protagonist', { outfit: '黑色大衣', condition: '' }),
+      toolCall('tc4', 'update_items', { add: [{ name: '黄铜钥匙', qty: 1, carried: true }] }),
+      toolCall('tc5', 'update_items', { add: [{ name: '手电筒', qty: 1 }], remove: ['旧地图'] }),
+      toolCall('tc6', 'update_scenes', {
+        add: [{ path: ['王都', '档案室'], desc: '石砌旧档案室' }],
+        reparent: [{ node: ['旧亭'], newPath: ['王都', '旧亭'] }],
+      }),
+      toolCall('tc7', 'update_npcs', {
+        update: [{ name: '艾琳', affinityInner: 1, affinityOuter: null, affinityNote: '交出钥匙表示初步信任' }],
+      }),
+      toolCall('tc8', 'update_plans', {
+        add: [{ kind: 'plan', content: '打开地下金库', targetTime: '今晚' }],
+        update: [{ id: 'p1', targetTime: '明天上午' }],
+        resolve: [{ id: 'p2', outcome: 'done', reason: '已取到钥匙' }],
+      }),
+      toolCall('tc9', 'update_life_details', {
+        add: [{ subject: '艾琳', text: '喝茶不加糖', topics: ['饮食'], anchors: ['茶'] }],
+        update: [{ id: 'd1', text: '习惯早起' }],
+        archive: ['d2'],
+      }),
+      toolCall('tc10', 'update_knowledge', {
+        add: [{ who: '艾琳', text: '知道林舟来查档案' }, { who: '路人甲', text: '非名册角色由下游过滤' }],
+        update: [{ id: 'k1', text: '确认林舟是王室密使' }],
+        remove: ['k2'],
+      }),
+      toolCall('tc11', 'update_vars', {
+        ops: [
+          { op: 'add', path: '信任度', delta: 5 },
+          { op: 'set', path: '标记.档案室', value: true },
+          { op: 'assign', path: '阵营', key: '档案局', valueJson: '{"态度":"合作","声望":20}' },
+        ],
+      }),
+    ];
+
+    const out = mergeAndValidateSummaryToolCalls(calls, '<thinking>核对完成</thinking>', baseCtx);
+    expect(out.usedContentFallback).toBe(false);
+    expect(out.validToolCallIds.size).toBe(11);
+    expect(out.result.ok).toBe(true);
+    if (!out.result.ok) return;
+
+    expect(out.result.value).toEqual({
+      summary: '林舟在档案室从艾琳手里接过黄铜钥匙。',
+      timeStart: '2026/9/10 09:00',
+      timeEnd: '2026/9/10 09:15',
+      location: '档案室',
+      locationPath: ['王都', '档案室'],
+      sceneFocus: {
+        situation: '林舟与艾琳在档案室核对卷宗。',
+        participants: ['林舟', '艾琳'],
+        pendingBeat: '准备前往地下金库。',
+      },
+      protagonist: { outfit: '黑色大衣', condition: '' },
+      items: {
+        add: [
+          { name: '黄铜钥匙', qty: 1, carried: true },
+          { name: '手电筒', qty: 1 },
+        ],
+        remove: ['旧地图'],
+      },
+      scenes: {
+        add: [{ path: ['王都', '档案室'], desc: '石砌旧档案室' }],
+        reparent: [{ node: ['旧亭'], newPath: ['王都', '旧亭'] }],
+      },
+      npcs: {
+        update: [{ name: '艾琳', affinityInner: 1, affinityOuter: null, affinityNote: '交出钥匙表示初步信任' }],
+      },
+      plans: {
+        add: [{ kind: 'plan', content: '打开地下金库', targetTime: '今晚' }],
+        update: [{ id: 'p1', targetTime: '明天上午' }],
+        resolve: [{ id: 'p2', outcome: 'done', reason: '已取到钥匙' }],
+      },
+      lifeDetails: {
+        add: [{ subject: '艾琳', text: '喝茶不加糖', topics: ['饮食'], anchors: ['茶'] }],
+        update: [{ id: 'd1', text: '习惯早起' }],
+        archive: ['d2'],
+      },
+      knowledge: {
+        add: [
+          { who: '艾琳', text: '知道林舟来查档案' },
+          { who: '路人甲', text: '非名册角色由下游过滤' },
+        ],
+        update: [{ id: 'k1', text: '确认林舟是王室密使' }],
+        remove: ['k2'],
+      },
+      vars: [
+        { op: 'add', path: '信任度', delta: 5 },
+        { op: 'set', path: '标记.档案室', value: true },
+        { op: 'assign', path: '阵营', key: '档案局', value: { 态度: '合作', 声望: 20 } },
+      ],
+    });
+  });
+
+  it('update_scene_focus 传 clear:true 时规整为 sceneFocus:null', () => {
+    const out = mergeAndValidateSummaryToolCalls(
+      [
+        toolCall('tc1', 'record_summary', { summary: '众人各自散去。', timeStart: 't1', timeEnd: 't2' }),
+        toolCall('tc2', 'update_scene_focus', { clear: true }),
+      ],
+      '',
+      baseCtx,
+    );
+    expect(out.result.ok).toBe(true);
+    if (out.result.ok) expect(out.result.value.sceneFocus).toBeNull();
+  });
+
+  it('模型未调工具但正文含合法 JSON 时自动回退解析', () => {
+    const raw = '<thinking>ok</thinking>{"summary":"正文兜底摘要","timeStart":"t1","timeEnd":"t2"}';
+    const out = mergeAndValidateSummaryToolCalls([], raw, baseCtx);
+    expect(out.usedContentFallback).toBe(true);
+    expect(out.result.ok).toBe(true);
+    if (out.result.ok) expect(out.result.value.summary).toBe('正文兜底摘要');
+  });
+
+  it('修复轮(requireSummary:false)只提交修复的域工具即可通过校验', () => {
+    const out = mergeAndValidateSummaryToolCalls(
+      [toolCall('tc_fix', 'update_plans', { resolve: [{ id: 'p1', outcome: 'done' }] })],
+      '',
+      baseCtx,
+      { requireSummary: false },
+    );
+    expect(out.result.ok).toBe(true);
+    expect(out.validToolCallIds.has('tc_fix')).toBe(true);
+    const merged = mergeSummaryDeltas(
+      { summary: '已有摘要', timeStart: 't1', timeEnd: 't2', items: { add: [{ name: '钥匙', qty: 1 }] } },
+      out.mergedPartial,
+    );
+    expect(merged.summary).toBe('已有摘要');
+    expect(merged.items?.add).toHaveLength(1);
+    expect(merged.plans?.resolve).toEqual([{ id: 'p1', outcome: 'done' }]);
+  });
+});
+
+describe('边界校验器:拦截非法字段并精确定位', () => {
+  it('拦截越界短序号、非法好感档位、同计划 update+resolve 冲突、非正数量与坏 valueJson', () => {
+    const res = validateSummaryDelta(
+      {
+        summary: '测试摘要',
+        timeStart: 't1',
+        timeEnd: 't2',
+        items: { add: [{ name: '药水', qty: 0 }] },
+        npcs: { update: [{ name: '艾琳', affinityInner: 80, affinityOuter: '友善' }] },
+        plans: {
+          update: [{ id: 'p1', targetTime: '明天' }],
+          resolve: [{ id: 'p1', outcome: 'done' }, { id: 'p9', outcome: 'invalid' }],
+        },
+        lifeDetails: { update: [{ id: 'd9', text: '越界' }] },
+        knowledge: { remove: ['k9'] },
+        vars: [{ op: 'set', path: 'x', valueJson: '{bad json' }],
+      },
+      baseCtx,
+    );
+
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    const paths = res.issues.map(i => i.path);
+    expect(paths).toContain('items.add[0].qty');
+    expect(paths).toContain('npcs.update[0].affinityInner');
+    expect(paths).toContain('npcs.update[0].affinityOuter');
+    expect(paths).toContain('plans.resolve[0]');
+    expect(paths).toContain('plans.resolve[1].id');
+    expect(paths).toContain('lifeDetails.update[0].id');
+    expect(paths).toContain('knowledge.remove[0]');
+    expect(paths).toContain('vars[0].valueJson');
+    // 即使子域报错,合法 summary 仍保留在 partial 中用于耗尽重试保底
+    expect(res.partial?.summary).toBe('测试摘要');
+  });
+
+  it('缺少 record_summary 或参数解析失败时生成精准的 role:tool 局部修复消息', () => {
+    const calls: ToolCall[] = [
+      toolCall('tc_ok', 'update_items', { add: [{ name: '钥匙', qty: 1 }] }),
+      toolCall('tc_bad_plan', 'update_plans', { resolve: [{ id: 'p9', outcome: 'done' }] }),
+      toolCall('tc_bad_json', 'update_npcs', '{broken'),
+    ];
+    const out = mergeAndValidateSummaryToolCalls(calls, '', baseCtx);
+    expect(out.result.ok).toBe(false);
+    if (out.result.ok) return;
+
+    expect(out.validToolCallIds.has('tc_ok')).toBe(true);
+    expect(out.validToolCallIds.has('tc_bad_plan')).toBe(false);
+    expect(out.validToolCallIds.has('tc_bad_json')).toBe(false);
+    expect(out.result.issues.some(i => i.path === 'record_summary')).toBe(true);
+
+    const repairMsgs = buildToolRepairMessages(calls, out.validToolCallIds, out.result.issues);
+    expect(repairMsgs).toHaveLength(4);
+    expect(repairMsgs[0]).toEqual({
+      role: 'tool',
+      tool_call_id: 'tc_ok',
+      name: 'update_items',
+      content: JSON.stringify({ ok: true }),
+    });
+    expect(repairMsgs[1].role).toBe('tool');
+    if (repairMsgs[1].role === 'tool') {
+      expect(JSON.parse(repairMsgs[1].content)).toMatchObject({ ok: false });
+      expect(repairMsgs[1].content).toContain('p1..p2');
+    }
+    expect(repairMsgs[2].role).toBe('tool');
+    if (repairMsgs[2].role === 'tool') {
+      expect(JSON.parse(repairMsgs[2].content)).toMatchObject({ ok: false });
+    }
+    expect(repairMsgs[3].role).toBe('user');
+    expect(repairMsgs[3].content).toContain('record_summary');
+    expect(repairMsgs[3].content).toContain('不要重复调用已返回 ok:true 的工具');
+  });
+
+  it('includeKnowledge=false 时静默忽略模型硬塞的 knowledge 而不报错', () => {
+    const res = validateSummaryDelta(
+      {
+        summary: '简单对话。',
+        timeStart: 't1',
+        timeEnd: 't2',
+        knowledge: { update: [{ id: 'k99', text: '忽略' }] },
+      },
+      { ...baseCtx, includeKnowledge: false, knowledgeCount: 0 },
+    );
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.value.knowledge).toBeUndefined();
+  });
+
+  it('buildTextRepairMessage 输出精准路径清单', () => {
+    const msg = buildTextRepairMessage([{ path: 'floors', message: '长度必须等于 3' }], 'batch');
+    expect(msg.role).toBe('user');
+    expect(msg.content).toContain('floors: 长度必须等于 3');
+    expect(msg.content).toContain('floors 数组');
+  });
+});
+
+describe('validateBatchFloors / validateResummary / parseQueryRewriteJson', () => {
+  it('validateBatchFloors 校验精确楼数与每楼非空 summary', () => {
+    expect(
+      validateBatchFloors(
+        {
+          thinking: 'ok',
+          floors: [
+            { n: 1, summary: '第一楼摘要', timeStart: 't1', timeEnd: 't2' },
+            { n: 2, summary: '第二楼摘要', timeStart: 't2', timeEnd: 't3' },
+          ],
+        },
+        2,
+      ),
+    ).toEqual({
+      ok: true,
+      value: {
+        floors: [
+          { n: 1, summary: '第一楼摘要', timeStart: 't1', timeEnd: 't2' },
+          { n: 2, summary: '第二楼摘要', timeStart: 't2', timeEnd: 't3' },
+        ],
+      },
+    });
+
+    const wrongLen = validateBatchFloors({ floors: [{ n: 1, summary: '只有一楼' }] }, 2);
+    expect(wrongLen.ok).toBe(false);
+    if (!wrongLen.ok) {
+      expect(wrongLen.issues[0].path).toBe('floors');
+      expect(wrongLen.partial?.floors).toHaveLength(1);
+    }
+
+    const emptySummary = validateBatchFloors({ floors: [{ n: 1, summary: '   ' }] }, 1);
+    expect(emptySummary.ok).toBe(false);
+  });
+
+  it('validateResummary 校验非空 summary', () => {
+    expect(validateResummary({ thinking: 'checked', summary: '合并总结' })).toEqual({
+      ok: true,
+      value: { summary: '合并总结' },
+    });
+    expect(validateResummary({ summary: '' }).ok).toBe(false);
+    expect(validateResummary(null).ok).toBe(false);
+  });
+
+  it('parseQueryRewriteJson 解析并去重清洗 JSON,对纯文本 INTENT/Q 返回 null 以便回退', () => {
+    expect(
+      parseQueryRewriteJson(
+        '```json\n{"intent":"「林舟追问钥匙下落」","queries":["林舟 钥匙","林舟 钥匙"," 档案室 艾琳 "]}\n```',
+      ),
+    ).toEqual({
+      intent: '「林舟追问钥匙下落」',
+      queries: ['林舟 钥匙', '档案室 艾琳'],
+    });
+    expect(parseQueryRewriteJson('INTENT: 追问钥匙\nQ1: 林舟 钥匙')).toBeNull();
+    expect(parseQueryRewriteJson('{"intent":"","queries":[]}')).toBeNull();
+  });
+});

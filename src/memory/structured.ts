@@ -1,0 +1,2081 @@
+import type { ChatMsg, ResponseFormat, ToolCall, ToolDefinition } from '@/api/client';
+import { extractJsonObject } from './json';
+import { cleanNpcAffinityLevel } from './npcRelations';
+import type {
+  ItemDelta,
+  JsonValue,
+  LifeDetailAdd,
+  LifeDetailUpdate,
+  NpcDelta,
+  PlanOutcome,
+  PlanResolveItem,
+  PlanUpdateItem,
+  ProtagonistDelta,
+  SceneDelta,
+  SceneFocus,
+  SceneReparent,
+  SummaryDelta,
+  VarOp,
+} from './types';
+
+/**
+ * 副 API 结构化输出协议层(纯函数,无 ST/Vue/网络依赖):
+ *  - 单楼摘要的按域拆分工具定义(Tool Calling,方案 A);
+ *  - 总结 / 批量补摘 / 查询重写的固定形状 JSON Schema(response_format);
+ *  - 统一边界校验器、工具调用归并器、局部修复消息构造器。
+ */
+
+export const SUMMARY_TOOL_NAMES = [
+  'record_summary',
+  'update_scene_focus',
+  'update_protagonist',
+  'update_items',
+  'update_scenes',
+  'update_npcs',
+  'update_plans',
+  'update_life_details',
+  'update_knowledge',
+  'update_vars',
+] as const;
+
+export type SummaryToolName = (typeof SUMMARY_TOOL_NAMES)[number];
+export const SUMMARY_TOOL_NAME_SET: ReadonlySet<string> = new Set(SUMMARY_TOOL_NAMES);
+
+export interface SummaryToolOptions {
+  hasTimeTags: boolean;
+  includeKnowledge: boolean;
+  includeVars: boolean;
+}
+
+export interface ValidationIssue {
+  path: string;
+  message: string;
+  toolCallId?: string;
+  toolName?: string;
+}
+
+export interface SummaryValidationContext {
+  hasTimeTags: boolean;
+  openPlanCount: number;
+  lifeDetailCount: number;
+  knowledgeCount: number;
+  includeKnowledge: boolean;
+  includeVars: boolean;
+}
+
+export type ValidationResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; issues: ValidationIssue[]; partial?: Partial<T> };
+
+export type ValidatedSummaryDelta = SummaryDelta & { summary: string };
+
+export interface BatchFloorEntry {
+  n?: number;
+  summary: string;
+  timeStart?: string;
+  timeEnd?: string;
+}
+
+export interface ValidatedBatchResult {
+  floors: BatchFloorEntry[];
+}
+
+export interface ToolMergeValidationOutput {
+  result: ValidationResult<ValidatedSummaryDelta>;
+  validToolCallIds: Set<string>;
+  usedContentFallback: boolean;
+  mergedPartial: Partial<SummaryDelta>;
+}
+
+/* ============ 固定形状 ResponseFormat(总结 / 批量补摘 / 查询重写) ============ */
+
+export const JSON_OBJECT_RESPONSE_FORMAT: ResponseFormat = { type: 'json_object' };
+
+export const RESUMMARY_RESPONSE_FORMAT: ResponseFormat = {
+  type: 'json_schema',
+  json_schema: {
+    name: 'bbs_resummary',
+    strict: true,
+    schema: {
+      type: 'object',
+      properties: {
+        thinking: { type: 'string', description: '简要核对记录(可留空字符串)' },
+        summary: { type: 'string', description: '最终合并后的总结正文' },
+      },
+      required: ['thinking', 'summary'],
+      additionalProperties: false,
+    },
+  },
+};
+
+// 不写 minItems/maxItems:OpenAI strict 与部分代理会直接 400 拒绝数组长度关键字,精确楼数由边界校验器把关。
+export const BATCH_SUMMARY_RESPONSE_FORMAT: ResponseFormat = {
+  type: 'json_schema',
+  json_schema: {
+    name: 'bbs_batch_summary',
+    strict: true,
+    schema: {
+      type: 'object',
+      properties: {
+        thinking: { type: 'string', description: '逐楼核对记录(可留空字符串)' },
+        floors: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              n: { type: 'integer', description: '楼层序号(从 1 开始)' },
+              summary: { type: 'string', description: '该楼层叙事摘要正文' },
+              timeStart: { type: 'string', description: '该楼起始故事内时间(正文已有时间标签时可留空字符串)' },
+              timeEnd: { type: 'string', description: '该楼结束故事内时间(正文已有时间标签时可留空字符串)' },
+            },
+            required: ['n', 'summary', 'timeStart', 'timeEnd'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['thinking', 'floors'],
+      additionalProperties: false,
+    },
+  },
+};
+
+export const QUERY_REWRITE_RESPONSE_FORMAT: ResponseFormat = {
+  type: 'json_schema',
+  json_schema: {
+    name: 'bbs_query_rewrite',
+    strict: true,
+    schema: {
+      type: 'object',
+      properties: {
+        intent: { type: 'string', description: '当前剧情与交互意图的 2-4 句客观描述' },
+        queries: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '覆盖不同维度的多条简短检索查询句',
+        },
+      },
+      required: ['intent', 'queries'],
+      additionalProperties: false,
+    },
+  },
+};
+
+/* ============ 协议系统指令(精简中文,配合既有规则消息追加在末尾) ============ */
+
+export function buildSummaryToolDirective(hasTimeTags: boolean): string {
+  const timeTip = hasTimeTags
+    ? '正文已有时间标签,无需传 timeStart/timeEnd。'
+    : '正文无时间标签,调用 record_summary 时必须一并提供 timeStart 与 timeEnd。';
+  return [
+    '【工具提交协议(覆盖上文输出格式要求)】',
+    '1. 先在普通回复正文里完成简短 <thinking>...</thinking> 逐项核对(不要在正文写 JSON),随后在同一轮并行调用工具提交结果。',
+    `2. 必须调用 record_summary 提交本楼摘要(以及发生变化的 location/locationPath);${timeTip}`,
+    '3. 仅对本楼实际发生变化的域并行调用对应 update_* 工具,无变化的域不要调用。',
+    '4. 上文所有事实核对、记录门槛、覆盖语义、时间与人名规范照常生效。',
+  ].join('\n');
+}
+
+export const JSON_MODE_DIRECTIVE =
+  '【JSON 格式约束(覆盖上文输出格式要求)】直接输出唯一合法的 JSON 对象,不要在 JSON 外输出 <thinking> 标签、解释文字或 Markdown 代码块围栏;如需简要核对记录,请写入 JSON 的 "thinking" 字符串字段。其余业务字段名与规则与上文完全一致。';
+
+export const QUERY_REWRITE_JSON_DIRECTIVE =
+  '【JSON 格式约束】不要输出 INTENT:/Q: 纯文本行,直接输出唯一合法的 JSON 对象 {"intent":"...","queries":["..."]}(不要代码块围栏或额外说明),保持原有的 2–4 句意图描述以及多维度检索句覆盖与长度要求。';
+
+/* ============ 单楼摘要按域拆分工具注册表(不设 strict:true,避免 OpenAI strict 拒收可选稀疏字段) ============ */
+
+const NPC_AFFINITY_SCHEMA = {
+  enum: [-2, -1, 0, 1, 2, null],
+  description: '五档定性估计(-2 到 2);null 表示明确恢复未知;无变化省略',
+};
+
+const NPC_ENTRY_SCHEMA = {
+  type: 'object',
+  properties: {
+    name: { type: 'string', description: '角色姓名(必填)' },
+    gender: { type: 'string', description: '性别(档案层,短值)' },
+    age: { type: 'string', description: '年龄原文(首次明确或纠正时填写)' },
+    relation: { type: 'string', description: '与主角的关系(覆盖型,空字符串清空)' },
+    ties: { type: 'string', description: '与其他角色的重要长期关系(分号分隔)' },
+    title: { type: 'string', description: '身份/职业一句话(空字符串清空)' },
+    desc: { type: 'string', description: '长期固定外貌特征(空字符串清空)' },
+    personality: { type: 'string', description: '简单性格' },
+    outfit: { type: 'string', description: '当前着装(即时层覆盖型,空字符串清空)' },
+    condition: { type: 'string', description: '当前身体/健康状态(即时层覆盖型,空字符串清空)' },
+    important: { type: 'boolean', description: '是否剧情主要角色' },
+    follow: { type: 'boolean', description: '是否随主角同行(默认定点 false)' },
+    location: { type: 'string', description: '定点所在地(空字符串表示离场且去向不明)' },
+    affinityInner: NPC_AFFINITY_SCHEMA,
+    affinityOuter: NPC_AFFINITY_SCHEMA,
+    affinityNote: { type: 'string', description: '一句好感依据/表现说明(空字符串清空)' },
+  },
+  required: ['name'],
+  additionalProperties: false,
+};
+
+export function buildSummaryTools(opts: SummaryToolOptions): ToolDefinition[] {
+  const recordProps: Record<string, unknown> = {
+    summary: { type: 'string', description: '本楼层叙事摘要正文(必填)' },
+  };
+  const recordRequired = ['summary'];
+  if (!opts.hasTimeTags) {
+    recordProps.timeStart = { type: 'string', description: '本楼起始故事内时间(必填)' };
+    recordProps.timeEnd = { type: 'string', description: '本楼结束故事内时间(必填)' };
+    recordRequired.push('timeStart', 'timeEnd');
+  }
+  recordProps.location = { type: 'string', description: '当前地点发生变化时填新地点' };
+  recordProps.locationPath = {
+    type: 'array',
+    items: { type: 'string' },
+    description: '与 location 配套的已知场景节点完整路径(由粗到细);无法对应已知节点时给空数组',
+  };
+
+  const tools: ToolDefinition[] = [
+    {
+      type: 'function',
+      function: {
+        name: 'record_summary',
+        description: '提交本楼层的核心叙事摘要(必填),以及本楼发生变化的当前地点与场景定位路径。',
+        parameters: {
+          type: 'object',
+          properties: recordProps,
+          required: recordRequired,
+          additionalProperties: false,
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'update_scene_focus',
+        description: '整卡覆盖当前互动局势卡,或传 clear:true 清空(仅本楼局势有变化时调用)。',
+        parameters: {
+          type: 'object',
+          properties: {
+            clear: { type: 'boolean', description: '为 true 时清空当前局势卡' },
+            situation: { type: 'string', description: '当前局面一句话(非清空时必填)' },
+            participants: { type: 'array', items: { type: 'string' }, description: '当前在场参与者名单' },
+            tension: { type: 'string', description: '明确且持续的互动张力(无则省略)' },
+            pendingBeat: { type: 'string', description: '正文明确预告/已启动待结果的即将发生之事(无则省略)' },
+          },
+          additionalProperties: false,
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'update_protagonist',
+        description: '更新主角客观档案(省略字段保持旧值,传空字符串""表示明确清空)。',
+        parameters: {
+          type: 'object',
+          properties: {
+            gender: { type: 'string', description: '性别/性别表现(空串清空)' },
+            age: { type: 'string', description: '年龄原文(空串清空)' },
+            identity: { type: 'string', description: '当前身份/职业/地位(空串清空)' },
+            appearance: { type: 'string', description: '稳定外貌/身体特征(空串清空)' },
+            outfit: { type: 'string', description: '当前着装(空串清空)' },
+            condition: { type: 'string', description: '当前身体状态/健康(恢复正常传空串清空)' },
+          },
+          additionalProperties: false,
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'update_items',
+        description: '提交本楼物品清单的新增、变更与移除(仅物品有变化时调用)。',
+        parameters: {
+          type: 'object',
+          properties: {
+            add: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  qty: { type: 'number', description: '获得的数量(正数)' },
+                  desc: { type: 'string' },
+                  carried: { type: 'boolean', description: '是否随身(省略视为随身,放某地填 false)' },
+                  location: { type: 'string', description: 'carried=false 时的存放地点' },
+                },
+                required: ['name', 'qty'],
+                additionalProperties: false,
+              },
+            },
+            update: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  qty: { type: 'number', description: '变更后的新数量(非负数)' },
+                  desc: { type: 'string' },
+                  carried: { type: 'boolean' },
+                  location: { type: 'string' },
+                },
+                required: ['name'],
+                additionalProperties: false,
+              },
+            },
+            remove: { type: 'array', items: { type: 'string' }, description: '按物品名移除' },
+          },
+          additionalProperties: false,
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'update_scenes',
+        description: '提交本楼场景/地点树的新增、描述更新或重设父级(仅地点树有变化时调用)。',
+        parameters: {
+          type: 'object',
+          properties: {
+            add: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  path: { type: 'array', items: { type: 'string' }, description: '完整地理路径(由粗到细)' },
+                  desc: { type: 'string', description: '地点客观简述(可省)' },
+                },
+                required: ['path'],
+                additionalProperties: false,
+              },
+            },
+            update: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  path: { type: 'array', items: { type: 'string' } },
+                  desc: { type: 'string', description: '更新后的地点描述(空字符串清空描述)' },
+                },
+                required: ['path', 'desc'],
+                additionalProperties: false,
+              },
+            },
+            reparent: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  node: { type: 'array', items: { type: 'string' }, description: '节点当前完整路径' },
+                  newPath: { type: 'array', items: { type: 'string' }, description: '迁移后的新完整路径' },
+                  descs: {
+                    type: 'object',
+                    additionalProperties: { type: 'string' },
+                    description: '新路径上补充描述的层级映射(地名 -> 描述)',
+                  },
+                },
+                required: ['node', 'newPath'],
+                additionalProperties: false,
+              },
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'update_npcs',
+        description: '提交本楼 NPC 名册的新增、状态/档案/好感更新与移除(仅 NPC 有变化时调用)。',
+        parameters: {
+          type: 'object',
+          properties: {
+            add: { type: 'array', items: NPC_ENTRY_SCHEMA },
+            update: { type: 'array', items: NPC_ENTRY_SCHEMA },
+            remove: { type: 'array', items: { type: 'string' }, description: '按角色名移除(永久退场/死亡)' },
+          },
+          additionalProperties: false,
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'update_plans',
+        description: '提交本楼计划/悬念的新增、改期更新与了结(同一编号不可同时 update 与 resolve)。',
+        parameters: {
+          type: 'object',
+          properties: {
+            add: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  kind: { type: 'string', enum: ['plan', 'suspense'] },
+                  content: { type: 'string' },
+                  createdTime: { type: 'string' },
+                  targetTime: { type: 'string' },
+                },
+                required: ['kind', 'content'],
+                additionalProperties: false,
+              },
+            },
+            update: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string', description: '短序号如 p1/p2' },
+                  content: { type: 'string' },
+                  targetTime: { type: 'string', description: '新期限(空字符串清除旧期限)' },
+                },
+                required: ['id'],
+                additionalProperties: false,
+              },
+            },
+            resolve: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string', description: '短序号如 p1/p2' },
+                  outcome: { type: 'string', enum: ['done', 'cancelled', 'failed'] },
+                  reason: { type: 'string', description: '一句话了结原因' },
+                },
+                required: ['id', 'outcome'],
+                additionalProperties: false,
+              },
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'update_life_details',
+        description: '提交本楼生活小档案的新增、更新、沉降或删除(不包含手动投放层 tier)。',
+        parameters: {
+          type: 'object',
+          properties: {
+            add: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  subject: { type: 'string', description: 'user 表示主角,其他填角色名' },
+                  text: { type: 'string' },
+                  topics: { type: 'array', items: { type: 'string' } },
+                  anchors: { type: 'array', items: { type: 'string' } },
+                  until: { type: 'string' },
+                },
+                required: ['text'],
+                additionalProperties: false,
+              },
+            },
+            update: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string', description: '短序号如 d1/d2' },
+                  subject: { type: 'string' },
+                  text: { type: 'string' },
+                  topics: { type: 'array', items: { type: 'string' } },
+                  anchors: { type: 'array', items: { type: 'string' } },
+                  until: { type: 'string' },
+                },
+                required: ['id'],
+                additionalProperties: false,
+              },
+            },
+            archive: { type: 'array', items: { type: 'string' }, description: '沉降的短序号如 d1/d2' },
+            remove: { type: 'array', items: { type: 'string' }, description: '删除的短序号如 d1/d2' },
+          },
+          additionalProperties: false,
+        },
+      },
+    },
+  ];
+
+  if (opts.includeKnowledge) {
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'update_knowledge',
+        description: '提交本楼角色对主角了解清单的新增、更新与删除(仅涉及角色认知变化时调用)。',
+        parameters: {
+          type: 'object',
+          properties: {
+            add: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  who: { type: 'string', description: '知情角色名(须在 NPC 名册中)' },
+                  text: { type: 'string', description: '该角色知道或以为的主角之事' },
+                },
+                required: ['who', 'text'],
+                additionalProperties: false,
+              },
+            },
+            update: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string', description: '短序号如 k1/k2' },
+                  text: { type: 'string' },
+                },
+                required: ['id', 'text'],
+                additionalProperties: false,
+              },
+            },
+            remove: { type: 'array', items: { type: 'string' }, description: '删除的短序号如 k1/k2' },
+          },
+          additionalProperties: false,
+        },
+      },
+    });
+  }
+
+  if (opts.includeVars) {
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'update_vars',
+        description: '提交本楼自定义变量的路径修改命令列表(仅变量状态变化时调用)。',
+        parameters: {
+          type: 'object',
+          properties: {
+            ops: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  op: { type: 'string', enum: ['set', 'assign', 'remove', 'add'] },
+                  path: { type: 'string', description: '点/括号路径,空字符串表示根对象' },
+                  key: { description: 'assign/remove 用的对象键(字符串)或数组下标(数字)' },
+                  value: { description: 'set/assign 写入的任意 JSON 值' },
+                  valueJson: { type: 'string', description: '若不便直接传嵌套对象,可用合法 JSON 字符串提供 value' },
+                  delta: { type: 'number', description: 'add 命令的数值增量(负数表示减)' },
+                },
+                required: ['op', 'path'],
+                additionalProperties: false,
+              },
+            },
+          },
+          required: ['ops'],
+          additionalProperties: false,
+        },
+      },
+    });
+  }
+
+  return tools;
+}
+
+/* ============ 基础类型守卫与短序号校验 ============ */
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function nonEmptyString(v: unknown): string | null {
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : null;
+}
+
+function isStringArray(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every(item => typeof item === 'string');
+}
+
+function parsePlanRefKey(raw: unknown, openPlanCount: number): string | null {
+  const s = nonEmptyString(raw);
+  if (!s) return null;
+  if (s.startsWith('plan:') && s.length > 5) return s;
+  const m = s.match(/^p?(\d+)$/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isInteger(n) || n < 1 || n > openPlanCount) return null;
+  return `p${n}`;
+}
+
+function isValidDetailRef(raw: unknown, lifeDetailCount: number): boolean {
+  const s = nonEmptyString(raw);
+  if (!s) return false;
+  if (s.startsWith('detail:') && s.length > 7) return true;
+  const m = s.match(/^d(\d+)$/i);
+  if (!m) return false;
+  const n = Number(m[1]);
+  return Number.isInteger(n) && n >= 1 && n <= lifeDetailCount;
+}
+
+function isValidKnowledgeRef(raw: unknown, knowledgeCount: number): boolean {
+  const s = nonEmptyString(raw);
+  if (!s) return false;
+  if (s.startsWith('know:') && s.length > 5) return true;
+  const m = s.match(/^k(\d+)$/i);
+  if (!m) return false;
+  const n = Number(m[1]);
+  return Number.isInteger(n) && n >= 1 && n <= knowledgeCount;
+}
+
+/* ============ 分域边界校验器 ============ */
+
+function validateSceneFocusField(raw: unknown, issues: ValidationIssue[]): SceneFocus | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (!isPlainObject(raw)) {
+    issues.push({ path: 'sceneFocus', message: '必须是对象或 null' });
+    return undefined;
+  }
+  const situation = nonEmptyString(raw.situation);
+  if (!situation) {
+    issues.push({ path: 'sceneFocus.situation', message: '必须是非空字符串' });
+    return undefined;
+  }
+  let participants: string[] = [];
+  if (raw.participants !== undefined) {
+    if (!isStringArray(raw.participants)) {
+      issues.push({ path: 'sceneFocus.participants', message: '必须是字符串数组' });
+    } else {
+      participants = raw.participants.map(s => s.trim()).filter(Boolean);
+    }
+  }
+  const out: SceneFocus = { situation, participants };
+  if (raw.tension !== undefined) {
+    if (typeof raw.tension !== 'string') issues.push({ path: 'sceneFocus.tension', message: '必须是字符串' });
+    else if (raw.tension.trim()) out.tension = raw.tension.trim();
+  }
+  if (raw.pendingBeat !== undefined) {
+    if (typeof raw.pendingBeat !== 'string') issues.push({ path: 'sceneFocus.pendingBeat', message: '必须是字符串' });
+    else if (raw.pendingBeat.trim()) out.pendingBeat = raw.pendingBeat.trim();
+  }
+  return out;
+}
+
+function validateProtagonistField(raw: unknown, issues: ValidationIssue[]): ProtagonistDelta | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainObject(raw)) {
+    issues.push({ path: 'protagonist', message: '必须是对象' });
+    return undefined;
+  }
+  const out: ProtagonistDelta = {};
+  const keys = ['gender', 'age', 'identity', 'appearance', 'outfit', 'condition'] as const;
+  for (const key of keys) {
+    if (raw[key] === undefined) continue;
+    if (typeof raw[key] !== 'string') {
+      issues.push({ path: `protagonist.${key}`, message: '必须是字符串(空串表示清空)' });
+      continue;
+    }
+    out[key] = raw[key].trim();
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function validateItemsField(raw: unknown, issues: ValidationIssue[]): SummaryDelta['items'] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainObject(raw)) {
+    issues.push({ path: 'items', message: '必须是对象' });
+    return undefined;
+  }
+  const out: NonNullable<SummaryDelta['items']> = {};
+
+  if (raw.add !== undefined) {
+    if (!Array.isArray(raw.add)) {
+      issues.push({ path: 'items.add', message: '必须是数组' });
+    } else {
+      const valid: ItemDelta[] = [];
+      raw.add.forEach((entry, idx) => {
+        const prefix = `items.add[${idx}]`;
+        if (!isPlainObject(entry)) {
+          issues.push({ path: prefix, message: '必须是对象' });
+          return;
+        }
+        const name = nonEmptyString(entry.name);
+        if (!name) {
+          issues.push({ path: `${prefix}.name`, message: '必须是非空字符串' });
+          return;
+        }
+        let ok = true;
+        const item: ItemDelta = { name };
+        if (entry.qty !== undefined) {
+          if (typeof entry.qty !== 'number' || !Number.isFinite(entry.qty) || entry.qty <= 0) {
+            issues.push({ path: `${prefix}.qty`, message: '必须是大于 0 的有限数字' });
+            ok = false;
+          } else {
+            item.qty = entry.qty;
+          }
+        }
+        if (entry.desc !== undefined) {
+          if (typeof entry.desc !== 'string') {
+            issues.push({ path: `${prefix}.desc`, message: '必须是字符串' });
+            ok = false;
+          } else if (entry.desc.trim()) {
+            item.desc = entry.desc.trim();
+          }
+        }
+        if (entry.carried !== undefined) {
+          if (typeof entry.carried !== 'boolean') {
+            issues.push({ path: `${prefix}.carried`, message: '必须是布尔值' });
+            ok = false;
+          } else {
+            item.carried = entry.carried;
+          }
+        }
+        if (entry.location !== undefined) {
+          if (typeof entry.location !== 'string') {
+            issues.push({ path: `${prefix}.location`, message: '必须是字符串' });
+            ok = false;
+          } else if (entry.location.trim()) {
+            item.location = entry.location.trim();
+          }
+        }
+        if (ok) valid.push(item);
+      });
+      if (valid.length) out.add = valid;
+    }
+  }
+
+  if (raw.update !== undefined) {
+    if (!Array.isArray(raw.update)) {
+      issues.push({ path: 'items.update', message: '必须是数组' });
+    } else {
+      const valid: ItemDelta[] = [];
+      raw.update.forEach((entry, idx) => {
+        const prefix = `items.update[${idx}]`;
+        if (!isPlainObject(entry)) {
+          issues.push({ path: prefix, message: '必须是对象' });
+          return;
+        }
+        const name = nonEmptyString(entry.name);
+        if (!name) {
+          issues.push({ path: `${prefix}.name`, message: '必须是非空字符串' });
+          return;
+        }
+        let ok = true;
+        const item: ItemDelta = { name };
+        if (entry.qty !== undefined) {
+          if (typeof entry.qty !== 'number' || !Number.isFinite(entry.qty) || entry.qty < 0) {
+            issues.push({ path: `${prefix}.qty`, message: '必须是非负有限数字' });
+            ok = false;
+          } else {
+            item.qty = entry.qty;
+          }
+        }
+        if (entry.desc !== undefined) {
+          if (typeof entry.desc !== 'string') {
+            issues.push({ path: `${prefix}.desc`, message: '必须是字符串' });
+            ok = false;
+          } else if (entry.desc.trim()) {
+            item.desc = entry.desc.trim();
+          }
+        }
+        if (entry.carried !== undefined) {
+          if (typeof entry.carried !== 'boolean') {
+            issues.push({ path: `${prefix}.carried`, message: '必须是布尔值' });
+            ok = false;
+          } else {
+            item.carried = entry.carried;
+          }
+        }
+        if (entry.location !== undefined) {
+          if (typeof entry.location !== 'string') {
+            issues.push({ path: `${prefix}.location`, message: '必须是字符串' });
+            ok = false;
+          } else if (entry.location.trim()) {
+            item.location = entry.location.trim();
+          }
+        }
+        if (ok) valid.push(item);
+      });
+      if (valid.length) out.update = valid;
+    }
+  }
+
+  if (raw.remove !== undefined) {
+    if (!Array.isArray(raw.remove)) {
+      issues.push({ path: 'items.remove', message: '必须是字符串数组' });
+    } else {
+      const valid: string[] = [];
+      raw.remove.forEach((entry, idx) => {
+        const name = nonEmptyString(entry);
+        if (!name) issues.push({ path: `items.remove[${idx}]`, message: '必须是非空物品名字符串' });
+        else valid.push(name);
+      });
+      if (valid.length) out.remove = valid;
+    }
+  }
+
+  return Object.keys(out).length ? out : undefined;
+}
+
+function validateNonEmptyPath(raw: unknown, pathLabel: string, issues: ValidationIssue[]): string[] | null {
+  if (!isStringArray(raw)) {
+    issues.push({ path: pathLabel, message: '必须是非空字符串数组' });
+    return null;
+  }
+  const cleaned = raw.map(s => s.trim()).filter(Boolean);
+  if (!cleaned.length) {
+    issues.push({ path: pathLabel, message: '路径不能为空数组' });
+    return null;
+  }
+  return cleaned;
+}
+
+function validateScenesField(raw: unknown, issues: ValidationIssue[]): SummaryDelta['scenes'] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainObject(raw)) {
+    issues.push({ path: 'scenes', message: '必须是对象' });
+    return undefined;
+  }
+  const out: NonNullable<SummaryDelta['scenes']> = {};
+
+  if (raw.add !== undefined) {
+    if (!Array.isArray(raw.add)) {
+      issues.push({ path: 'scenes.add', message: '必须是数组' });
+    } else {
+      const valid: SceneDelta[] = [];
+      raw.add.forEach((entry, idx) => {
+        const prefix = `scenes.add[${idx}]`;
+        if (!isPlainObject(entry)) {
+          issues.push({ path: prefix, message: '必须是对象' });
+          return;
+        }
+        const path = validateNonEmptyPath(entry.path, `${prefix}.path`, issues);
+        if (!path) return;
+        if (entry.desc !== undefined && typeof entry.desc !== 'string') {
+          issues.push({ path: `${prefix}.desc`, message: '必须是字符串' });
+          return;
+        }
+        const desc = typeof entry.desc === 'string' && entry.desc.trim() ? entry.desc.trim() : undefined;
+        valid.push(desc ? { path, desc } : { path });
+      });
+      if (valid.length) out.add = valid;
+    }
+  }
+
+  if (raw.update !== undefined) {
+    if (!Array.isArray(raw.update)) {
+      issues.push({ path: 'scenes.update', message: '必须是数组' });
+    } else {
+      const valid: SceneDelta[] = [];
+      raw.update.forEach((entry, idx) => {
+        const prefix = `scenes.update[${idx}]`;
+        if (!isPlainObject(entry)) {
+          issues.push({ path: prefix, message: '必须是对象' });
+          return;
+        }
+        const path = validateNonEmptyPath(entry.path, `${prefix}.path`, issues);
+        if (!path) return;
+        if (typeof entry.desc !== 'string') {
+          issues.push({ path: `${prefix}.desc`, message: '必须提供字符串 desc(空串表示清空描述)' });
+          return;
+        }
+        valid.push({ path, desc: entry.desc.trim() });
+      });
+      if (valid.length) out.update = valid;
+    }
+  }
+
+  if (raw.reparent !== undefined) {
+    if (!Array.isArray(raw.reparent)) {
+      issues.push({ path: 'scenes.reparent', message: '必须是数组' });
+    } else {
+      const valid: SceneReparent[] = [];
+      raw.reparent.forEach((entry, idx) => {
+        const prefix = `scenes.reparent[${idx}]`;
+        if (!isPlainObject(entry)) {
+          issues.push({ path: prefix, message: '必须是对象' });
+          return;
+        }
+        const node = validateNonEmptyPath(entry.node, `${prefix}.node`, issues);
+        const newPath = validateNonEmptyPath(entry.newPath, `${prefix}.newPath`, issues);
+        if (!node || !newPath) return;
+        let descs: Record<string, string> | undefined;
+        if (entry.descs !== undefined) {
+          if (!isPlainObject(entry.descs)) {
+            issues.push({ path: `${prefix}.descs`, message: '必须是字符串映射对象' });
+            return;
+          }
+          descs = {};
+          for (const [k, v] of Object.entries(entry.descs)) {
+            if (typeof v !== 'string') {
+              issues.push({ path: `${prefix}.descs.${k}`, message: '必须是字符串' });
+              return;
+            }
+            if (k.trim() && v.trim()) descs[k.trim()] = v.trim();
+          }
+        }
+        valid.push(descs && Object.keys(descs).length ? { node, newPath, descs } : { node, newPath });
+      });
+      if (valid.length) out.reparent = valid;
+    }
+  }
+
+  return Object.keys(out).length ? out : undefined;
+}
+
+const NPC_STRING_KEYS = [
+  'gender',
+  'age',
+  'relation',
+  'ties',
+  'title',
+  'desc',
+  'personality',
+  'outfit',
+  'condition',
+  'location',
+  'affinityNote',
+] as const;
+
+function validateNpcEntry(entry: unknown, prefix: string, issues: ValidationIssue[]): NpcDelta | null {
+  if (!isPlainObject(entry)) {
+    issues.push({ path: prefix, message: '必须是对象' });
+    return null;
+  }
+  const name = nonEmptyString(entry.name);
+  if (!name) {
+    issues.push({ path: `${prefix}.name`, message: '必须是非空字符串' });
+    return null;
+  }
+  let ok = true;
+  const out: NpcDelta = { name };
+  for (const key of NPC_STRING_KEYS) {
+    if (entry[key] === undefined) continue;
+    if (typeof entry[key] !== 'string') {
+      issues.push({ path: `${prefix}.${key}`, message: '必须是字符串' });
+      ok = false;
+    } else {
+      out[key] = entry[key].trim();
+    }
+  }
+  for (const key of ['important', 'follow'] as const) {
+    if (entry[key] === undefined) continue;
+    if (typeof entry[key] !== 'boolean') {
+      issues.push({ path: `${prefix}.${key}`, message: '必须是布尔值' });
+      ok = false;
+    } else {
+      out[key] = entry[key];
+    }
+  }
+  for (const key of ['affinityInner', 'affinityOuter'] as const) {
+    if (entry[key] === undefined) continue;
+    const cleaned = cleanNpcAffinityLevel(entry[key]);
+    if (cleaned === undefined) {
+      issues.push({ path: `${prefix}.${key}`, message: '必须是 -2 到 2 的整数或 null(未知)' });
+      ok = false;
+    } else {
+      out[key] = cleaned;
+    }
+  }
+  return ok ? out : null;
+}
+
+function validateNpcsField(raw: unknown, issues: ValidationIssue[]): SummaryDelta['npcs'] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainObject(raw)) {
+    issues.push({ path: 'npcs', message: '必须是对象' });
+    return undefined;
+  }
+  const out: NonNullable<SummaryDelta['npcs']> = {};
+
+  for (const bucket of ['add', 'update'] as const) {
+    if (raw[bucket] === undefined) continue;
+    if (!Array.isArray(raw[bucket])) {
+      issues.push({ path: `npcs.${bucket}`, message: '必须是数组' });
+      continue;
+    }
+    const valid: NpcDelta[] = [];
+    raw[bucket].forEach((entry, idx) => {
+      const cleaned = validateNpcEntry(entry, `npcs.${bucket}[${idx}]`, issues);
+      if (cleaned) valid.push(cleaned);
+    });
+    if (valid.length) out[bucket] = valid;
+  }
+
+  if (raw.remove !== undefined) {
+    if (!Array.isArray(raw.remove)) {
+      issues.push({ path: 'npcs.remove', message: '必须是字符串数组' });
+    } else {
+      const valid: string[] = [];
+      raw.remove.forEach((entry, idx) => {
+        const name = nonEmptyString(entry);
+        if (!name) issues.push({ path: `npcs.remove[${idx}]`, message: '必须是非空角色名字符串' });
+        else valid.push(name);
+      });
+      if (valid.length) out.remove = valid;
+    }
+  }
+
+  return Object.keys(out).length ? out : undefined;
+}
+
+function validatePlansField(
+  raw: unknown,
+  openPlanCount: number,
+  issues: ValidationIssue[],
+): SummaryDelta['plans'] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainObject(raw)) {
+    issues.push({ path: 'plans', message: '必须是对象' });
+    return undefined;
+  }
+  const out: NonNullable<SummaryDelta['plans']> = {};
+  const updatedKeys = new Set<string>();
+
+  if (raw.add !== undefined) {
+    if (!Array.isArray(raw.add)) {
+      issues.push({ path: 'plans.add', message: '必须是数组' });
+    } else {
+      const valid: NonNullable<NonNullable<SummaryDelta['plans']>['add']> = [];
+      raw.add.forEach((entry, idx) => {
+        const prefix = `plans.add[${idx}]`;
+        if (!isPlainObject(entry)) {
+          issues.push({ path: prefix, message: '必须是对象' });
+          return;
+        }
+        const content = nonEmptyString(entry.content);
+        if (!content) {
+          issues.push({ path: `${prefix}.content`, message: '必须是非空字符串' });
+          return;
+        }
+        let kind: 'plan' | 'suspense' = 'plan';
+        if (entry.kind !== undefined) {
+          if (entry.kind !== 'plan' && entry.kind !== 'suspense') {
+            issues.push({ path: `${prefix}.kind`, message: '只能是 "plan" 或 "suspense"' });
+            return;
+          }
+          kind = entry.kind;
+        }
+        const item: NonNullable<NonNullable<SummaryDelta['plans']>['add']>[number] = { kind, content };
+        if (entry.createdTime !== undefined) {
+          if (typeof entry.createdTime !== 'string') {
+            issues.push({ path: `${prefix}.createdTime`, message: '必须是字符串' });
+            return;
+          }
+          if (entry.createdTime.trim()) item.createdTime = entry.createdTime.trim();
+        }
+        if (entry.targetTime !== undefined) {
+          if (typeof entry.targetTime !== 'string') {
+            issues.push({ path: `${prefix}.targetTime`, message: '必须是字符串' });
+            return;
+          }
+          if (entry.targetTime.trim()) item.targetTime = entry.targetTime.trim();
+        }
+        valid.push(item);
+      });
+      if (valid.length) out.add = valid;
+    }
+  }
+
+  if (raw.update !== undefined) {
+    if (!Array.isArray(raw.update)) {
+      issues.push({ path: 'plans.update', message: '必须是数组' });
+    } else {
+      const valid: PlanUpdateItem[] = [];
+      raw.update.forEach((entry, idx) => {
+        const prefix = `plans.update[${idx}]`;
+        if (!isPlainObject(entry)) {
+          issues.push({ path: prefix, message: '必须是对象' });
+          return;
+        }
+        const key = parsePlanRefKey(entry.id, openPlanCount);
+        if (!key) {
+          issues.push({
+            path: `${prefix}.id`,
+            message:
+              openPlanCount > 0
+                ? `无效的计划编号(当前仅允许 p1..p${openPlanCount})`
+                : '当前没有未了结计划可更新',
+          });
+          return;
+        }
+        const item: PlanUpdateItem = { id: String(entry.id).trim() };
+        if (entry.content !== undefined) {
+          if (typeof entry.content !== 'string') {
+            issues.push({ path: `${prefix}.content`, message: '必须是字符串' });
+            return;
+          }
+          if (entry.content.trim()) item.content = entry.content.trim();
+        }
+        if (entry.targetTime !== undefined) {
+          if (typeof entry.targetTime !== 'string') {
+            issues.push({ path: `${prefix}.targetTime`, message: '必须是字符串' });
+            return;
+          }
+          item.targetTime = entry.targetTime.trim();
+        }
+        if (item.content === undefined && item.targetTime === undefined) {
+          issues.push({ path: prefix, message: 'update 至少需提供非空 content 或 targetTime' });
+          return;
+        }
+        updatedKeys.add(key);
+        valid.push(item);
+      });
+      if (valid.length) out.update = valid;
+    }
+  }
+
+  if (raw.resolve !== undefined) {
+    if (!Array.isArray(raw.resolve)) {
+      issues.push({ path: 'plans.resolve', message: '必须是数组' });
+    } else {
+      const valid: PlanResolveItem[] = [];
+      raw.resolve.forEach((entry, idx) => {
+        const prefix = `plans.resolve[${idx}]`;
+        if (typeof entry === 'string') {
+          const key = parsePlanRefKey(entry, openPlanCount);
+          if (!key) {
+            issues.push({
+              path: prefix,
+              message:
+                openPlanCount > 0
+                  ? `无效的计划编号(当前仅允许 p1..p${openPlanCount})`
+                  : '当前没有未了结计划可了结',
+            });
+            return;
+          }
+          if (updatedKeys.has(key)) {
+            issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼同时 update 和 resolve` });
+            return;
+          }
+          valid.push(entry.trim());
+          return;
+        }
+        if (!isPlainObject(entry)) {
+          issues.push({ path: prefix, message: '必须是对象或计划编号字符串' });
+          return;
+        }
+        const key = parsePlanRefKey(entry.id, openPlanCount);
+        if (!key) {
+          issues.push({
+            path: `${prefix}.id`,
+            message:
+              openPlanCount > 0
+                ? `无效的计划编号(当前仅允许 p1..p${openPlanCount})`
+                : '当前没有未了结计划可了结',
+          });
+          return;
+        }
+        if (updatedKeys.has(key)) {
+          issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼同时 update 和 resolve` });
+          return;
+        }
+        let outcome: PlanOutcome | undefined;
+        if (entry.outcome !== undefined) {
+          if (entry.outcome !== 'done' && entry.outcome !== 'cancelled' && entry.outcome !== 'failed') {
+            issues.push({ path: `${prefix}.outcome`, message: '只能是 "done"、"cancelled" 或 "failed"' });
+            return;
+          }
+          outcome = entry.outcome;
+        }
+        if (entry.reason !== undefined && typeof entry.reason !== 'string') {
+          issues.push({ path: `${prefix}.reason`, message: '必须是字符串' });
+          return;
+        }
+        const item: Exclude<PlanResolveItem, string> = { id: String(entry.id).trim() };
+        if (outcome) item.outcome = outcome;
+        if (typeof entry.reason === 'string' && entry.reason.trim()) item.reason = entry.reason.trim();
+        valid.push(item);
+      });
+      if (valid.length) out.resolve = valid;
+    }
+  }
+
+  return Object.keys(out).length ? out : undefined;
+}
+
+function validateLifeDetailsField(
+  raw: unknown,
+  lifeDetailCount: number,
+  issues: ValidationIssue[],
+): SummaryDelta['lifeDetails'] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainObject(raw)) {
+    issues.push({ path: 'lifeDetails', message: '必须是对象' });
+    return undefined;
+  }
+  const out: NonNullable<SummaryDelta['lifeDetails']> = {};
+
+  if (raw.add !== undefined) {
+    if (!Array.isArray(raw.add)) {
+      issues.push({ path: 'lifeDetails.add', message: '必须是数组' });
+    } else {
+      const valid: LifeDetailAdd[] = [];
+      raw.add.forEach((entry, idx) => {
+        const prefix = `lifeDetails.add[${idx}]`;
+        if (!isPlainObject(entry)) {
+          issues.push({ path: prefix, message: '必须是对象' });
+          return;
+        }
+        const text = nonEmptyString(entry.text);
+        if (!text) {
+          issues.push({ path: `${prefix}.text`, message: '必须是非空字符串' });
+          return;
+        }
+        let ok = true;
+        const item: LifeDetailAdd = { text };
+        if (entry.subject !== undefined) {
+          if (typeof entry.subject !== 'string') {
+            issues.push({ path: `${prefix}.subject`, message: '必须是字符串' });
+            ok = false;
+          } else if (entry.subject.trim()) {
+            item.subject = entry.subject.trim();
+          }
+        }
+        if (entry.topics !== undefined) {
+          if (!isStringArray(entry.topics)) {
+            issues.push({ path: `${prefix}.topics`, message: '必须是字符串数组' });
+            ok = false;
+          } else {
+            item.topics = entry.topics.map(s => s.trim()).filter(Boolean);
+          }
+        }
+        if (entry.anchors !== undefined) {
+          if (!isStringArray(entry.anchors)) {
+            issues.push({ path: `${prefix}.anchors`, message: '必须是字符串数组' });
+            ok = false;
+          } else {
+            item.anchors = entry.anchors.map(s => s.trim()).filter(Boolean);
+          }
+        }
+        if (entry.until !== undefined) {
+          if (typeof entry.until !== 'string') {
+            issues.push({ path: `${prefix}.until`, message: '必须是字符串' });
+            ok = false;
+          } else if (entry.until.trim()) {
+            item.until = entry.until.trim();
+          }
+        }
+        if (ok) valid.push(item);
+      });
+      if (valid.length) out.add = valid;
+    }
+  }
+
+  if (raw.update !== undefined) {
+    if (!Array.isArray(raw.update)) {
+      issues.push({ path: 'lifeDetails.update', message: '必须是数组' });
+    } else {
+      const valid: LifeDetailUpdate[] = [];
+      raw.update.forEach((entry, idx) => {
+        const prefix = `lifeDetails.update[${idx}]`;
+        if (!isPlainObject(entry)) {
+          issues.push({ path: prefix, message: '必须是对象' });
+          return;
+        }
+        if (!isValidDetailRef(entry.id, lifeDetailCount)) {
+          issues.push({
+            path: `${prefix}.id`,
+            message:
+              lifeDetailCount > 0
+                ? `无效的档案编号(当前仅允许 d1..d${lifeDetailCount})`
+                : '当前没有生活小档案可更新',
+          });
+          return;
+        }
+        let ok = true;
+        const item: LifeDetailUpdate = { id: String(entry.id).trim() };
+        if (entry.subject !== undefined) {
+          if (typeof entry.subject !== 'string') {
+            issues.push({ path: `${prefix}.subject`, message: '必须是字符串' });
+            ok = false;
+          } else if (entry.subject.trim()) {
+            item.subject = entry.subject.trim();
+          }
+        }
+        if (entry.text !== undefined) {
+          if (typeof entry.text !== 'string') {
+            issues.push({ path: `${prefix}.text`, message: '必须是字符串' });
+            ok = false;
+          } else if (entry.text.trim()) {
+            item.text = entry.text.trim();
+          }
+        }
+        if (entry.topics !== undefined) {
+          if (!isStringArray(entry.topics)) {
+            issues.push({ path: `${prefix}.topics`, message: '必须是字符串数组' });
+            ok = false;
+          } else {
+            item.topics = entry.topics.map(s => s.trim()).filter(Boolean);
+          }
+        }
+        if (entry.anchors !== undefined) {
+          if (!isStringArray(entry.anchors)) {
+            issues.push({ path: `${prefix}.anchors`, message: '必须是字符串数组' });
+            ok = false;
+          } else {
+            item.anchors = entry.anchors.map(s => s.trim()).filter(Boolean);
+          }
+        }
+        if (entry.until !== undefined) {
+          if (typeof entry.until !== 'string') {
+            issues.push({ path: `${prefix}.until`, message: '必须是字符串' });
+            ok = false;
+          } else {
+            item.until = entry.until.trim();
+          }
+        }
+        if (ok) valid.push(item);
+      });
+      if (valid.length) out.update = valid;
+    }
+  }
+
+  for (const bucket of ['archive', 'remove'] as const) {
+    if (raw[bucket] === undefined) continue;
+    if (!Array.isArray(raw[bucket])) {
+      issues.push({ path: `lifeDetails.${bucket}`, message: '必须是编号字符串数组' });
+      continue;
+    }
+    const valid: string[] = [];
+    raw[bucket].forEach((entry, idx) => {
+      if (!isValidDetailRef(entry, lifeDetailCount)) {
+        issues.push({
+          path: `lifeDetails.${bucket}[${idx}]`,
+          message:
+            lifeDetailCount > 0
+              ? `无效的档案编号(当前仅允许 d1..d${lifeDetailCount})`
+              : `当前没有生活小档案可 ${bucket}`,
+        });
+      } else {
+        valid.push(String(entry).trim());
+      }
+    });
+    if (valid.length) out[bucket] = valid;
+  }
+
+  return Object.keys(out).length ? out : undefined;
+}
+
+function validateKnowledgeField(
+  raw: unknown,
+  knowledgeCount: number,
+  issues: ValidationIssue[],
+): SummaryDelta['knowledge'] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainObject(raw)) {
+    issues.push({ path: 'knowledge', message: '必须是对象' });
+    return undefined;
+  }
+  const out: NonNullable<SummaryDelta['knowledge']> = {};
+
+  if (raw.add !== undefined) {
+    if (!Array.isArray(raw.add)) {
+      issues.push({ path: 'knowledge.add', message: '必须是数组' });
+    } else {
+      const valid: NonNullable<NonNullable<SummaryDelta['knowledge']>['add']> = [];
+      raw.add.forEach((entry, idx) => {
+        const prefix = `knowledge.add[${idx}]`;
+        if (!isPlainObject(entry)) {
+          issues.push({ path: prefix, message: '必须是对象' });
+          return;
+        }
+        // 不因名册外或主角名报错:finalizeKnowledge 会按既定语义静默过滤非名册角色
+        const who = nonEmptyString(entry.who) ?? nonEmptyString(entry.subject) ?? nonEmptyString(entry.name);
+        const text = nonEmptyString(entry.text);
+        if (!who) {
+          issues.push({ path: `${prefix}.who`, message: '必须是非空字符串' });
+          return;
+        }
+        if (!text) {
+          issues.push({ path: `${prefix}.text`, message: '必须是非空字符串' });
+          return;
+        }
+        valid.push({ who, text });
+      });
+      if (valid.length) out.add = valid;
+    }
+  }
+
+  if (raw.update !== undefined) {
+    if (!Array.isArray(raw.update)) {
+      issues.push({ path: 'knowledge.update', message: '必须是数组' });
+    } else {
+      const valid: NonNullable<NonNullable<SummaryDelta['knowledge']>['update']> = [];
+      raw.update.forEach((entry, idx) => {
+        const prefix = `knowledge.update[${idx}]`;
+        if (!isPlainObject(entry)) {
+          issues.push({ path: prefix, message: '必须是对象' });
+          return;
+        }
+        if (!isValidKnowledgeRef(entry.id, knowledgeCount)) {
+          issues.push({
+            path: `${prefix}.id`,
+            message:
+              knowledgeCount > 0
+                ? `无效的了解条目编号(当前仅允许 k1..k${knowledgeCount})`
+                : '当前没有了解条目可更新',
+          });
+          return;
+        }
+        const text = nonEmptyString(entry.text);
+        if (!text) {
+          issues.push({ path: `${prefix}.text`, message: '必须是非空字符串' });
+          return;
+        }
+        valid.push({ id: String(entry.id).trim(), text });
+      });
+      if (valid.length) out.update = valid;
+    }
+  }
+
+  if (raw.remove !== undefined) {
+    if (!Array.isArray(raw.remove)) {
+      issues.push({ path: 'knowledge.remove', message: '必须是编号字符串数组' });
+    } else {
+      const valid: string[] = [];
+      raw.remove.forEach((entry, idx) => {
+        if (!isValidKnowledgeRef(entry, knowledgeCount)) {
+          issues.push({
+            path: `knowledge.remove[${idx}]`,
+            message:
+              knowledgeCount > 0
+                ? `无效的了解条目编号(当前仅允许 k1..k${knowledgeCount})`
+                : '当前没有了解条目可删除',
+          });
+        } else {
+          valid.push(String(entry).trim());
+        }
+      });
+      if (valid.length) out.remove = valid;
+    }
+  }
+
+  return Object.keys(out).length ? out : undefined;
+}
+
+function validateVarsField(raw: unknown, issues: ValidationIssue[]): VarOp[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    issues.push({ path: 'vars', message: '必须是变量命令数组' });
+    return undefined;
+  }
+  const valid: VarOp[] = [];
+  raw.forEach((entry, idx) => {
+    const prefix = `vars[${idx}]`;
+    if (!isPlainObject(entry)) {
+      issues.push({ path: prefix, message: '必须是对象' });
+      return;
+    }
+    const op = entry.op;
+    if (op !== 'set' && op !== 'assign' && op !== 'remove' && op !== 'add') {
+      issues.push({ path: `${prefix}.op`, message: '只能是 "set"、"assign"、"remove" 或 "add"' });
+      return;
+    }
+    if (typeof entry.path !== 'string') {
+      issues.push({ path: `${prefix}.path`, message: '必须是字符串(空串表示根)' });
+      return;
+    }
+    const vo: VarOp = { op, path: entry.path };
+    if (entry.key !== undefined) {
+      if (typeof entry.key !== 'string' && !(typeof entry.key === 'number' && Number.isFinite(entry.key))) {
+        issues.push({ path: `${prefix}.key`, message: '必须是字符串或有限数字' });
+        return;
+      }
+      vo.key = entry.key;
+    }
+    let resolvedValue: JsonValue | undefined;
+    let hasValue = false;
+    if ('value' in entry && entry.value !== undefined) {
+      resolvedValue = entry.value as JsonValue;
+      hasValue = true;
+    } else if (typeof entry.valueJson === 'string') {
+      try {
+        resolvedValue = JSON.parse(entry.valueJson) as JsonValue;
+        hasValue = true;
+      } catch {
+        issues.push({ path: `${prefix}.valueJson`, message: '不是合法 JSON 字符串' });
+        return;
+      }
+    } else if (entry.valueJson !== undefined) {
+      issues.push({ path: `${prefix}.valueJson`, message: '必须是合法 JSON 字符串' });
+      return;
+    }
+
+    if (op === 'set') {
+      if (!hasValue) {
+        issues.push({ path: `${prefix}.value`, message: 'set 命令必须提供 value 或 valueJson' });
+        return;
+      }
+      vo.value = resolvedValue;
+    } else if (op === 'assign') {
+      if (!hasValue) {
+        issues.push({ path: `${prefix}.value`, message: 'assign 命令必须提供 value 或 valueJson' });
+        return;
+      }
+      vo.value = resolvedValue;
+    } else if (op === 'add') {
+      if (typeof entry.delta !== 'number' || !Number.isFinite(entry.delta)) {
+        issues.push({ path: `${prefix}.delta`, message: 'add 命令必须提供有限数字 delta' });
+        return;
+      }
+      vo.delta = entry.delta;
+    }
+    valid.push(vo);
+  });
+  return valid.length ? valid : undefined;
+}
+
+/**
+ * 校验单楼摘要增量对象(JSON 模式与正文回退共用)。
+ * 即使存在非致命字段错误,只要合法部分(尤其 summary)存在也会填入 partial,供耗尽重试时保底落盘。
+ */
+export function validateSummaryDelta(
+  raw: unknown,
+  ctx: SummaryValidationContext,
+): ValidationResult<ValidatedSummaryDelta> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, issues: [{ path: '$', message: '输出必须是合法 JSON 对象' }] };
+  }
+  const issues: ValidationIssue[] = [];
+  const partial: Partial<SummaryDelta> = {};
+
+  const summary = nonEmptyString(raw.summary);
+  if (!summary) {
+    issues.push({ path: 'summary', message: '必须提供非空摘要正文 summary' });
+  } else {
+    partial.summary = summary;
+  }
+
+  if (raw.time !== undefined && raw.time !== null) {
+    if (typeof raw.time !== 'string') issues.push({ path: 'time', message: '必须是字符串' });
+    else if (raw.time.trim()) partial.time = raw.time.trim();
+  }
+  if (raw.timeStart !== undefined && raw.timeStart !== null) {
+    if (typeof raw.timeStart !== 'string') issues.push({ path: 'timeStart', message: '必须是字符串' });
+    else if (raw.timeStart.trim()) partial.timeStart = raw.timeStart.trim();
+  }
+  if (raw.timeEnd !== undefined && raw.timeEnd !== null) {
+    if (typeof raw.timeEnd !== 'string') issues.push({ path: 'timeEnd', message: '必须是字符串' });
+    else if (raw.timeEnd.trim()) partial.timeEnd = raw.timeEnd.trim();
+  }
+  if (!ctx.hasTimeTags) {
+    if (!partial.timeStart) issues.push({ path: 'timeStart', message: '正文无时间标签,必须提供非空 timeStart' });
+    if (!partial.timeEnd) issues.push({ path: 'timeEnd', message: '正文无时间标签,必须提供非空 timeEnd' });
+  }
+
+  if (raw.location !== undefined && raw.location !== null) {
+    if (typeof raw.location !== 'string') issues.push({ path: 'location', message: '必须是字符串' });
+    else if (raw.location.trim()) partial.location = raw.location.trim();
+  }
+  if (raw.locationPath !== undefined && raw.locationPath !== null) {
+    if (!isStringArray(raw.locationPath)) {
+      issues.push({ path: 'locationPath', message: '必须是字符串数组' });
+    } else {
+      partial.locationPath = raw.locationPath.map(s => s.trim()).filter(Boolean);
+    }
+  }
+
+  const sceneFocus = validateSceneFocusField(raw.sceneFocus, issues);
+  if (sceneFocus !== undefined) partial.sceneFocus = sceneFocus;
+
+  const protagonist = validateProtagonistField(raw.protagonist, issues);
+  if (protagonist) partial.protagonist = protagonist;
+
+  const items = validateItemsField(raw.items, issues);
+  if (items) partial.items = items;
+
+  const scenes = validateScenesField(raw.scenes, issues);
+  if (scenes) partial.scenes = scenes;
+
+  const npcs = validateNpcsField(raw.npcs, issues);
+  if (npcs) partial.npcs = npcs;
+
+  const plans = validatePlansField(raw.plans, ctx.openPlanCount, issues);
+  if (plans) partial.plans = plans;
+
+  const lifeDetails = validateLifeDetailsField(raw.lifeDetails, ctx.lifeDetailCount, issues);
+  if (lifeDetails) partial.lifeDetails = lifeDetails;
+
+  if (ctx.includeKnowledge) {
+    const knowledge = validateKnowledgeField(raw.knowledge, ctx.knowledgeCount, issues);
+    if (knowledge) partial.knowledge = knowledge;
+  }
+
+  if (ctx.includeVars) {
+    const vars = validateVarsField(raw.vars, issues);
+    if (vars) partial.vars = vars;
+  }
+
+  if (issues.length === 0 && partial.summary) {
+    return { ok: true, value: partial as ValidatedSummaryDelta };
+  }
+  return {
+    ok: false,
+    issues,
+    ...(Object.keys(partial).length > 0 ? { partial } : {}),
+  };
+}
+
+/* ============ 增量归并(用于并行工具归并与修复轮合并) ============ */
+
+function concatOpt<T>(a?: T[], b?: T[]): T[] | undefined {
+  if (!a?.length) return b?.length ? [...b] : undefined;
+  if (!b?.length) return [...a];
+  return [...a, ...b];
+}
+
+export function mergeSummaryDeltas(base: Partial<SummaryDelta>, patch: Partial<SummaryDelta>): Partial<SummaryDelta> {
+  const out: Partial<SummaryDelta> = { ...base };
+
+  if (patch.summary !== undefined) out.summary = patch.summary;
+  if (patch.time !== undefined) out.time = patch.time;
+  if (patch.timeStart !== undefined) out.timeStart = patch.timeStart;
+  if (patch.timeEnd !== undefined) out.timeEnd = patch.timeEnd;
+  if (patch.location !== undefined) out.location = patch.location;
+  if (patch.locationPath !== undefined) out.locationPath = [...patch.locationPath];
+  if (patch.sceneFocus !== undefined) out.sceneFocus = patch.sceneFocus;
+
+  if (patch.protagonist) {
+    out.protagonist = { ...base.protagonist, ...patch.protagonist };
+  }
+
+  if (patch.items) {
+    const add = concatOpt(base.items?.add, patch.items.add);
+    const update = concatOpt(base.items?.update, patch.items.update);
+    const remove = concatOpt(base.items?.remove, patch.items.remove);
+    out.items = { ...(add ? { add } : {}), ...(update ? { update } : {}), ...(remove ? { remove } : {}) };
+  }
+
+  if (patch.scenes) {
+    const add = concatOpt(base.scenes?.add, patch.scenes.add);
+    const update = concatOpt(base.scenes?.update, patch.scenes.update);
+    const reparent = concatOpt(base.scenes?.reparent, patch.scenes.reparent);
+    out.scenes = { ...(add ? { add } : {}), ...(update ? { update } : {}), ...(reparent ? { reparent } : {}) };
+  }
+
+  if (patch.npcs) {
+    const add = concatOpt(base.npcs?.add, patch.npcs.add);
+    const update = concatOpt(base.npcs?.update, patch.npcs.update);
+    const remove = concatOpt(base.npcs?.remove, patch.npcs.remove);
+    out.npcs = { ...(add ? { add } : {}), ...(update ? { update } : {}), ...(remove ? { remove } : {}) };
+  }
+
+  if (patch.plans) {
+    const add = concatOpt(base.plans?.add, patch.plans.add);
+    const update = concatOpt(base.plans?.update, patch.plans.update);
+    const resolve = concatOpt(base.plans?.resolve, patch.plans.resolve);
+    out.plans = { ...(add ? { add } : {}), ...(update ? { update } : {}), ...(resolve ? { resolve } : {}) };
+  }
+
+  if (patch.lifeDetails) {
+    const add = concatOpt(base.lifeDetails?.add, patch.lifeDetails.add);
+    const update = concatOpt(base.lifeDetails?.update, patch.lifeDetails.update);
+    const archive = concatOpt(base.lifeDetails?.archive, patch.lifeDetails.archive);
+    const remove = concatOpt(base.lifeDetails?.remove, patch.lifeDetails.remove);
+    out.lifeDetails = {
+      ...(add ? { add } : {}),
+      ...(update ? { update } : {}),
+      ...(archive ? { archive } : {}),
+      ...(remove ? { remove } : {}),
+    };
+  }
+
+  if (patch.knowledge) {
+    const add = concatOpt(base.knowledge?.add, patch.knowledge.add);
+    const update = concatOpt(base.knowledge?.update, patch.knowledge.update);
+    const remove = concatOpt(base.knowledge?.remove, patch.knowledge.remove);
+    out.knowledge = { ...(add ? { add } : {}), ...(update ? { update } : {}), ...(remove ? { remove } : {}) };
+  }
+
+  if (patch.vars) {
+    out.vars = concatOpt(base.vars, patch.vars);
+  }
+
+  return out;
+}
+
+/* ============ Tool Calling 归并 + 分工具校验 ============ */
+
+function validateSingleToolCall(
+  name: SummaryToolName,
+  args: Record<string, unknown>,
+  ctx: SummaryValidationContext,
+): { issues: ValidationIssue[]; slice: Partial<SummaryDelta> } {
+  const issues: ValidationIssue[] = [];
+  const slice: Partial<SummaryDelta> = {};
+
+  switch (name) {
+    case 'record_summary': {
+      const summary = nonEmptyString(args.summary);
+      if (!summary) issues.push({ path: 'summary', message: '必须提供非空摘要正文 summary' });
+      else slice.summary = summary;
+
+      if (args.timeStart !== undefined && args.timeStart !== null) {
+        if (typeof args.timeStart !== 'string') issues.push({ path: 'timeStart', message: '必须是字符串' });
+        else if (args.timeStart.trim()) slice.timeStart = args.timeStart.trim();
+      }
+      if (args.timeEnd !== undefined && args.timeEnd !== null) {
+        if (typeof args.timeEnd !== 'string') issues.push({ path: 'timeEnd', message: '必须是字符串' });
+        else if (args.timeEnd.trim()) slice.timeEnd = args.timeEnd.trim();
+      }
+      if (!ctx.hasTimeTags) {
+        if (!slice.timeStart) issues.push({ path: 'timeStart', message: '正文无时间标签,必须提供非空 timeStart' });
+        if (!slice.timeEnd) issues.push({ path: 'timeEnd', message: '正文无时间标签,必须提供非空 timeEnd' });
+      }
+      if (args.location !== undefined && args.location !== null) {
+        if (typeof args.location !== 'string') issues.push({ path: 'location', message: '必须是字符串' });
+        else if (args.location.trim()) slice.location = args.location.trim();
+      }
+      if (args.locationPath !== undefined && args.locationPath !== null) {
+        if (!isStringArray(args.locationPath)) issues.push({ path: 'locationPath', message: '必须是字符串数组' });
+        else slice.locationPath = args.locationPath.map(s => s.trim()).filter(Boolean);
+      }
+      return { issues, slice };
+    }
+    case 'update_scene_focus': {
+      if (args.clear !== undefined && typeof args.clear !== 'boolean') {
+        issues.push({ path: 'clear', message: '必须是布尔值' });
+        return { issues, slice };
+      }
+      if (args.clear === true) {
+        slice.sceneFocus = null;
+        return { issues, slice };
+      }
+      const focus = validateSceneFocusField(
+        {
+          situation: args.situation,
+          participants: args.participants,
+          tension: args.tension,
+          pendingBeat: args.pendingBeat,
+        },
+        issues,
+      );
+      if (focus !== undefined) slice.sceneFocus = focus;
+      return { issues, slice };
+    }
+    case 'update_protagonist': {
+      const protagonist = validateProtagonistField(args, issues);
+      if (protagonist) slice.protagonist = protagonist;
+      return { issues, slice };
+    }
+    case 'update_items': {
+      const items = validateItemsField(args, issues);
+      if (items) slice.items = items;
+      return { issues, slice };
+    }
+    case 'update_scenes': {
+      const scenes = validateScenesField(args, issues);
+      if (scenes) slice.scenes = scenes;
+      return { issues, slice };
+    }
+    case 'update_npcs': {
+      const npcs = validateNpcsField(args, issues);
+      if (npcs) slice.npcs = npcs;
+      return { issues, slice };
+    }
+    case 'update_plans': {
+      const plans = validatePlansField(args, ctx.openPlanCount, issues);
+      if (plans) slice.plans = plans;
+      return { issues, slice };
+    }
+    case 'update_life_details': {
+      const lifeDetails = validateLifeDetailsField(args, ctx.lifeDetailCount, issues);
+      if (lifeDetails) slice.lifeDetails = lifeDetails;
+      return { issues, slice };
+    }
+    case 'update_knowledge': {
+      if (!ctx.includeKnowledge) return { issues, slice };
+      const knowledge = validateKnowledgeField(args, ctx.knowledgeCount, issues);
+      if (knowledge) slice.knowledge = knowledge;
+      return { issues, slice };
+    }
+    case 'update_vars': {
+      if (!ctx.includeVars) return { issues, slice };
+      const vars = validateVarsField(args.ops, issues);
+      if (vars) slice.vars = vars;
+      return { issues, slice };
+    }
+    default: {
+      const _exhaustive: never = name;
+      return _exhaustive;
+    }
+  }
+}
+
+export function mergeAndValidateSummaryToolCalls(
+  toolCalls: ToolCall[],
+  content: string,
+  ctx: SummaryValidationContext,
+  opts: { requireSummary?: boolean } = {},
+): ToolMergeValidationOutput {
+  const requireSummary = opts.requireSummary ?? true;
+  const validToolCallIds = new Set<string>();
+
+  if (toolCalls.length === 0) {
+    // 某些模型在带 tools 时仍直接把 JSON 写在正文里:允许回退解析正文 JSON,避免白白重发一轮。
+    const parsed = extractJsonObject<unknown>(content);
+    if (isPlainObject(parsed)) {
+      const result = validateSummaryDelta(parsed, ctx);
+      return {
+        result,
+        validToolCallIds,
+        usedContentFallback: true,
+        mergedPartial: result.ok ? result.value : (result.partial ?? {}),
+      };
+    }
+    return {
+      result: {
+        ok: false,
+        issues: [
+          {
+            path: 'tools',
+            message: requireSummary
+              ? '未调用 record_summary 工具,且正文未包含有效 JSON'
+              : '修复轮未调用任何工具',
+          },
+        ],
+      },
+      validToolCallIds,
+      usedContentFallback: false,
+      mergedPartial: {},
+    };
+  }
+
+  const allIssues: ValidationIssue[] = [];
+  let mergedPartial: Partial<SummaryDelta> = {};
+  let sawRecordSummary = false;
+
+  for (const tc of toolCalls) {
+    const rawName = tc.function.name;
+    const rawArgs = tc.function.arguments ?? '';
+    const parsedArgs = rawArgs.trim() === '' ? {} : extractJsonObject<unknown>(rawArgs);
+    if (!isPlainObject(parsedArgs)) {
+      allIssues.push({
+        path: rawName,
+        message: '工具参数不是合法 JSON 对象',
+        toolCallId: tc.id,
+        toolName: rawName,
+      });
+      continue;
+    }
+    if (!SUMMARY_TOOL_NAME_SET.has(rawName)) {
+      allIssues.push({
+        path: rawName,
+        message: `未知工具名 "${rawName}"`,
+        toolCallId: tc.id,
+        toolName: rawName,
+      });
+      continue;
+    }
+    const name = rawName as SummaryToolName;
+    if (name === 'record_summary') sawRecordSummary = true;
+
+    const { issues, slice } = validateSingleToolCall(name, parsedArgs, ctx);
+    for (const issue of issues) {
+      allIssues.push({ ...issue, toolCallId: tc.id, toolName: name });
+    }
+    if (issues.length === 0) {
+      validToolCallIds.add(tc.id);
+      mergedPartial = mergeSummaryDeltas(mergedPartial, slice);
+    } else if (name === 'record_summary' && slice.summary) {
+      // record_summary 字段全是覆盖标量,不会因修复轮重复累积;保留合法标量以供耗尽重试时保底落盘。
+      mergedPartial = mergeSummaryDeltas(mergedPartial, slice);
+    }
+  }
+
+  // 跨多次 update_plans 调用检查同编号 update + resolve 冲突
+  if (mergedPartial.plans?.update?.length && mergedPartial.plans?.resolve?.length) {
+    const updKeys = new Set(
+      mergedPartial.plans.update.map(u => parsePlanRefKey(u.id, ctx.openPlanCount)).filter((x): x is string => !!x),
+    );
+    for (const r of mergedPartial.plans.resolve) {
+      const ref = typeof r === 'string' ? r : r.id;
+      const key = parsePlanRefKey(ref, ctx.openPlanCount);
+      if (key && updKeys.has(key)) {
+        allIssues.push({ path: 'plans.resolve', message: `计划 ${key} 不能在同一楼同时 update 和 resolve` });
+      }
+    }
+  }
+
+  if (requireSummary && !mergedPartial.summary && !sawRecordSummary) {
+    allIssues.push({
+      path: 'record_summary',
+      message: '缺少必填工具调用 record_summary(至少需提供 summary)',
+    });
+  }
+
+  if (allIssues.length === 0 && (mergedPartial.summary || !requireSummary)) {
+    return {
+      result: { ok: true, value: mergedPartial as ValidatedSummaryDelta },
+      validToolCallIds,
+      usedContentFallback: false,
+      mergedPartial,
+    };
+  }
+  return {
+    result: {
+      ok: false,
+      issues: allIssues,
+      ...(Object.keys(mergedPartial).length > 0 ? { partial: mergedPartial } : {}),
+    },
+    validToolCallIds,
+    usedContentFallback: false,
+    mergedPartial,
+  };
+}
+
+/* ============ 局部修复消息构造器 ============ */
+
+export function buildToolRepairMessages(
+  toolCalls: ToolCall[],
+  validToolCallIds: Set<string>,
+  issues: ValidationIssue[],
+): ChatMsg[] {
+  const out: ChatMsg[] = [];
+  const issuesByCall = new Map<string, ValidationIssue[]>();
+
+  for (const issue of issues) {
+    if (issue.toolCallId) {
+      const list = issuesByCall.get(issue.toolCallId) ?? [];
+      list.push(issue);
+      issuesByCall.set(issue.toolCallId, list);
+    }
+  }
+
+  for (const tc of toolCalls) {
+    if (validToolCallIds.has(tc.id)) {
+      out.push({
+        role: 'tool',
+        tool_call_id: tc.id,
+        name: tc.function.name,
+        content: JSON.stringify({ ok: true }),
+      });
+    } else {
+      const errs = (issuesByCall.get(tc.id) ?? []).map(i => `${i.path}: ${i.message}`);
+      out.push({
+        role: 'tool',
+        tool_call_id: tc.id,
+        name: tc.function.name,
+        content: JSON.stringify({ ok: false, errors: errs.length ? errs : ['参数校验失败'] }),
+      });
+    }
+  }
+
+  const lines: string[] = ['上一轮工具调用存在以下校验错误,请仅重新调用失败或缺失的工具来修复(不要重复调用已返回 ok:true 的工具):'];
+  for (const issue of issues.slice(0, 12)) {
+    const scope = issue.toolName ? `[${issue.toolName}] ` : '';
+    lines.push(`- ${scope}${issue.path}: ${issue.message}`);
+  }
+  if (issues.length > 12) {
+    lines.push(`(另有 ${issues.length - 12} 条同类错误)`);
+  }
+  out.push({ role: 'user', content: lines.join('\n') });
+  return out;
+}
+
+export function buildTextRepairMessage(
+  issues: ValidationIssue[],
+  mode: 'summary' | 'batch' | 'resummary',
+): { role: 'user'; content: string } {
+  const targetLabel =
+    mode === 'batch'
+      ? '包含完整 floors 数组的唯一合法 JSON 对象'
+      : mode === 'resummary'
+        ? '包含非空 summary 字段的唯一合法 JSON 对象'
+        : '符合上文字段约束的唯一合法 JSON 对象';
+  const lines = [
+    '上一轮输出未通过格式校验,问题如下:',
+    ...issues.slice(0, 12).map(i => `- ${i.path}: ${i.message}`),
+    `请直接返回修正后的${targetLabel},不要附加解释或 Markdown 代码块围栏。`,
+  ];
+  return { role: 'user', content: lines.join('\n') };
+}
+
+/* ============ 批量补摘 / 总结 / 查询重写 边界校验与解析 ============ */
+
+export function validateBatchFloors(raw: unknown, expectedCount: number): ValidationResult<ValidatedBatchResult> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, issues: [{ path: '$', message: '输出必须是合法 JSON 对象' }] };
+  }
+  if (!Array.isArray(raw.floors)) {
+    return { ok: false, issues: [{ path: 'floors', message: '缺少 floors 数组' }] };
+  }
+  const issues: ValidationIssue[] = [];
+  if (raw.floors.length !== expectedCount) {
+    issues.push({
+      path: 'floors',
+      message: `floors 数组长度必须等于 ${expectedCount}(实际 ${raw.floors.length})`,
+    });
+  }
+  const floors: BatchFloorEntry[] = [];
+  raw.floors.forEach((entry, idx) => {
+    const prefix = `floors[${idx}]`;
+    if (!isPlainObject(entry)) {
+      issues.push({ path: prefix, message: '必须是对象' });
+      return;
+    }
+    const summary = nonEmptyString(entry.summary);
+    if (!summary) {
+      issues.push({ path: `${prefix}.summary`, message: '必须提供非空摘要正文 summary' });
+      return;
+    }
+    const item: BatchFloorEntry = { summary };
+    if (typeof entry.n === 'number' && Number.isFinite(entry.n)) item.n = entry.n;
+    if (typeof entry.timeStart === 'string' && entry.timeStart.trim()) item.timeStart = entry.timeStart.trim();
+    if (typeof entry.timeEnd === 'string' && entry.timeEnd.trim()) item.timeEnd = entry.timeEnd.trim();
+    floors.push(item);
+  });
+
+  if (issues.length === 0 && floors.length === expectedCount) {
+    return { ok: true, value: { floors } };
+  }
+  return {
+    ok: false,
+    issues,
+    ...(floors.length > 0 ? { partial: { floors } } : {}),
+  };
+}
+
+export function validateResummary(raw: unknown): ValidationResult<{ summary: string }> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, issues: [{ path: '$', message: '输出必须是合法 JSON 对象' }] };
+  }
+  const summary = nonEmptyString(raw.summary);
+  if (!summary) {
+    return { ok: false, issues: [{ path: 'summary', message: '必须提供非空总结正文 summary' }] };
+  }
+  return { ok: true, value: { summary } };
+}
+
+function sanitizeRewriteText(text: string, maxLen: number): string {
+  return String(text || '')
+    .trim()
+    .replace(/^["'“”‘’`]+|["'“”‘’`]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+/**
+ * 解析查询重写的 JSON 格式响应({"intent":"...","queries":["..."]})。
+ * 不是合法对象或缺少 queries 数组时返回 null,由调用方无感回退到 INTENT:/Q: 行解析。
+ */
+export function parseQueryRewriteJson(
+  raw: string,
+  limits: { maxQueries?: number; maxIntentLen?: number; maxQueryLen?: number } = {},
+): { intent: string; queries: string[] } | null {
+  const parsed = extractJsonObject<unknown>(raw);
+  if (!isPlainObject(parsed)) return null;
+  if (!Array.isArray(parsed.queries)) return null;
+
+  const maxQueries = limits.maxQueries ?? 6;
+  const maxIntentLen = limits.maxIntentLen ?? 360;
+  const maxQueryLen = limits.maxQueryLen ?? 220;
+
+  const intent = typeof parsed.intent === 'string' ? sanitizeRewriteText(parsed.intent, maxIntentLen) : '';
+  const queries: string[] = [];
+  const seen = new Set<string>();
+  for (const item of parsed.queries) {
+    if (typeof item !== 'string') continue;
+    const q = sanitizeRewriteText(item, maxQueryLen);
+    if (!q) continue;
+    const key = q.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    queries.push(q);
+    if (queries.length >= maxQueries) break;
+  }
+  if (!intent && queries.length === 0) return null;
+  return { intent, queries };
+}
