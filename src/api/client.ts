@@ -12,10 +12,63 @@ import type { ApiChannel } from './settings';
 export const GENERATE_URL = '/api/backends/chat-completions/generate';
 const DEFAULT_TIMEOUT_SEC = 180;
 
-export interface ChatMsg {
-  role: 'system' | 'user' | 'assistant';
-  content: string;
+export interface ToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
 }
+
+/** 纯文本消息(主 API generateRaw 与 ST 预设模式不支持 tool 角色或空 content)。 */
+export type TextChatMsg =
+  | { role: 'system' | 'user'; content: string }
+  | { role: 'assistant'; content: string };
+
+/** 完整 OpenAI Chat Completions 消息联合类型(含 tool_calls 与 tool 回传)。 */
+export type ChatMsg =
+  | { role: 'system' | 'user'; content: string }
+  | { role: 'assistant'; content: string | null; tool_calls?: ToolCall[] }
+  | { role: 'tool'; tool_call_id: string; name?: string; content: string };
+
+export interface ToolDefinition {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+    strict?: boolean;
+  };
+}
+
+export type ToolChoice = 'none' | 'auto' | 'required' | { type: 'function'; function: { name: string } };
+
+export type ResponseFormat =
+  | { type: 'json_object' }
+  | {
+      type: 'json_schema';
+      json_schema: {
+        name: string;
+        strict?: boolean;
+        schema: Record<string, unknown>;
+      };
+    };
+
+export interface CompletionProtocolOptions {
+  tools?: ToolDefinition[];
+  toolChoice?: ToolChoice;
+  parallelToolCalls?: boolean;
+  responseFormat?: ResponseFormat;
+}
+
+export interface CompletionResult {
+  content: string;
+  toolCalls: ToolCall[];
+  finishReason?: string;
+}
+
+export type EndpointCapabilityKey = 'tools' | 'jsonSchema' | 'jsonObject';
 
 export class ApiError extends Error {
   constructor(message: string, readonly status?: number) {
@@ -43,8 +96,72 @@ function alternateUrl(url: string): string {
   return /\/v1$/i.test(url) ? url.replace(/\/v1$/i, '') : `${url}/v1`;
 }
 
+/* ============ 端点协议能力缓存(单次会话内记住不支持 tools / json_schema / json_object 的端点) ============ */
+
+const unsupportedCapabilities = new Map<string, Set<EndpointCapabilityKey>>();
+
+export function endpointCapabilityKey(url: string, model: string): string {
+  return `${normalizeUrl(url)}::${model.trim()}`;
+}
+
+export function isCapabilityUnsupported(url: string, model: string, cap: EndpointCapabilityKey): boolean {
+  return unsupportedCapabilities.get(endpointCapabilityKey(url, model))?.has(cap) ?? false;
+}
+
+export function markCapabilityUnsupported(url: string, model: string, cap: EndpointCapabilityKey): void {
+  const key = endpointCapabilityKey(url, model);
+  let caps = unsupportedCapabilities.get(key);
+  if (!caps) {
+    caps = new Set();
+    unsupportedCapabilities.set(key, caps);
+  }
+  caps.add(cap);
+}
+
+export function resetCapabilityCache(): void {
+  unsupportedCapabilities.clear();
+}
+
+const PROTOCOL_REJECT_STATUSES = new Set([400, 404, 422, 501]);
+const NON_PROTOCOL_ERROR_RE =
+  /超时|timed?\s*out|aborted|unauthorized|invalid[\s_-]*api[\s_-]*key|rate\s*limit|too\s+many\s+requests|insufficient[\s_-]*(quota|balance|credit)|context\s*length|maximum\s+context|返回空内容/i;
+const REJECTION_CUE_RE =
+  /not\s+support|unsupported|does\s+not\s+support|doesn'?t\s+support|invalid|unknown|unrecognized|unexpected|disallowed|forbidden|extra_forbidden|not\s+allowed|not\s+permitted|must\s+be|only\s+support|not\s+available|not\s+implemented|不支持|不允许|无效|未启用/i;
+const GENERIC_UNKNOWN_PARAM_RE =
+  /\b(unsupported\s+parameter|extra_forbidden|unknown\s+field|unrecognized\s+request\s+argument|extra\s+inputs\s+are\s+not\s+permitted)\b/i;
+const UNRELATED_PARAM_RE =
+  /\b(temperature|max_tokens|presence_penalty|frequency_penalty|reasoning_effort|top_p|top_k|model|messages)\b/i;
+
+const CAPABILITY_KEYWORD_RE: Record<EndpointCapabilityKey, RegExp> = {
+  tools: /\b(tools|tool_choice|parallel_tool_calls|function_call|function\s+call(?:ing)?|tool\s+use|tool\s+call(?:ing)?)\b|工具调用|函数调用/i,
+  jsonSchema: /\b(json_schema|response_format|structured\s+output(?:s)?)\b|结构化输出/i,
+  jsonObject: /\b(json_object|response_format|structured\s+output(?:s)?)\b|结构化输出/i,
+};
+
+/**
+ * 判断异常是否属于端点明确拒绝某项结构化协议(tools / json_schema / json_object)。
+ * 只认 400/404/422/501 或 ST 代理 200 包装的上游错误体;绝不把 401/403/429/5xx/超时误判为协议不支持。
+ */
+export function isProtocolUnsupportedError(err: unknown, cap: EndpointCapabilityKey): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === 'AbortError') return false;
+  const status = err instanceof ApiError ? err.status : undefined;
+  if (status !== undefined && !PROTOCOL_REJECT_STATUSES.has(status)) return false;
+  const msg = err.message || '';
+  if (!msg || NON_PROTOCOL_ERROR_RE.test(msg)) return false;
+
+  if (CAPABILITY_KEYWORD_RE[cap].test(msg)) {
+    return status !== undefined || REJECTION_CUE_RE.test(msg);
+  }
+  if (status !== undefined && GENERIC_UNKNOWN_PARAM_RE.test(msg) && !UNRELATED_PARAM_RE.test(msg)) {
+    return true;
+  }
+  return false;
+}
+
 export interface RequestOptions {
   signal?: AbortSignal;
+  protocol?: CompletionProtocolOptions;
 }
 
 function validTimeoutSec(value: unknown): number {
@@ -86,6 +203,17 @@ async function withTimeout<T>(
 }
 
 /**
+ * 发起一次补全请求,返回完整结构化结果(content + toolCalls + finishReason)。
+ */
+export async function requestCompletionResult(
+  channel: ApiChannel,
+  messages: ChatMsg[],
+  opts: RequestOptions = {},
+): Promise<CompletionResult> {
+  return requestCompletionResultAtUrl(channel, messages, normalizeUrl(channel.url), opts);
+}
+
+/**
  * 发起一次补全请求,返回文本内容。
  */
 export async function requestCompletion(
@@ -99,14 +227,13 @@ export async function requestCompletion(
 /**
  * 构造发给 ST 代理的请求体(纯函数,便于测两条分支的产物)。
  *
- * 两条分支,按渠道有没有设思考强度二选一:
+ * 两条分支,按渠道有没有设思考强度或结构化协议(tools / response_format)二选一:
  *
- * ① 未设(reasoningEffort 为空 = auto):走 `chat_completion_source: 'openai'`,
+ * ① 未设思考强度且无结构化协议:走 `chat_completion_source: 'openai'`,
  *    与加本功能之前**逐字节一致**——存量用户零变化。
  *
- * ② 已设:走 `'custom'`。因为 ST 代理对 openai 源的 reasoning_effort 卡**模型名白名单**
- *    (src/constants.js 的 OPENAI_REASONING_EFFORT_MODELS,精确匹配 o1/o3/gpt-5 那批),
- *    模型名对不上就静默丢弃、还照样返回 200(实测确认),用户设了却无效且看不出来。
+ * ② 已设思考强度或带 tools / response_format:走 `'custom'`。因为 ST 代理对 openai 源的
+ *    reasoning_effort 卡模型名白名单,且非 custom 源不透传自定义 response_format / tools 扩展。
  *    custom 源的 custom_include_body 由服务端 mergeObjectWithYaml 直接并进上游请求体,
  *    不过任何白名单,任意字段/嵌套对象都能透传。
  *
@@ -122,13 +249,8 @@ export async function requestCompletion(
  *   退回用 ST 的 Custom 密钥,可能把用户另一个服务商的 key 发到本端点。
  *   故一律用 JSON.stringify 生成(YAML 是 JSON 的超集),转义交给它,不手拼。
  *
- * 另:请求体固定带 `tool_choice: 'none'`,这是给第三方 fetch 拦截器的声明式放行握手。
- * 酒馆助手预设脚本(如 Kemini Dramatron 面板)可能 monkey-patch `window.parent.fetch`,
- * 拦截所有 `/api/backends/…/generate` 请求并塞入合成工具 + 控制消息,把摘要劫持成
- * 工具调用(实测拖慢数倍)。这类拦截器普遍支持「调用方自带 tool_choice 就放行」
- * (Dramatron 的 callerControlsTools 对 'none' 明确 bypass),所以我们主动声明不用工具。
- * 对上游无影响:ST 服务端只在 tools 为非空数组时才转发 tool_choice
- * (src/endpoints/backends/chat-completions.js),本函数从不发 tools,该字段到不了服务商。
+ * 另:请求体顶层带 `tool_choice`(无工具时 `'none'`,有工具时取调用方指定的 `toolChoice ?? 'auto'`),
+ * 给第三方 fetch 拦截器(如 Dramatron 的 callerControlsTools)作放行握手,防止被劫持注入合成工具。
  *
  * (与柏宝绘 src/api/client.ts 的同名函数同源,行为保持一致。)
  */
@@ -137,43 +259,63 @@ export function buildRequestBody(
   messages: ChatMsg[],
   reverseProxy: string,
   stream: boolean,
+  protocol?: CompletionProtocolOptions,
 ): Record<string, unknown> {
   const effort = channel.reasoningEffort?.trim() ?? '';
+  const hasTools = Boolean(protocol?.tools?.length);
+  const hasResponseFormat = Boolean(protocol?.responseFormat);
+  const useCustom = Boolean(effort) || hasTools || hasResponseFormat;
+  const topToolChoice: ToolChoice = hasTools ? (protocol?.toolChoice ?? 'auto') : 'none';
+  const excludedKeys = (channel.excludeParams ?? []).map(p => p.trim()).filter(Boolean);
+
   const common = {
     model: channel.model,
     messages,
     temperature: channel.temperature ?? 1.0,
     max_tokens: channel.maxTokens ?? 65535,
     stream,
-    // 不用工具:见函数头注释,防第三方 fetch 拦截器把摘要改写成工具调用
-    tool_choice: 'none',
+    // 顶层声明 tool_choice:给第三方 fetch 拦截器的 callerControlsTools 放行握手
+    tool_choice: topToolChoice,
     // 静默:不影响主对话状态
     presence_penalty: 0,
     frequency_penalty: 0,
   };
 
-  const body: Record<string, unknown> = effort
-    ? {
-        chat_completion_source: 'custom',
-        custom_url: reverseProxy,
-        custom_include_headers: JSON.stringify({ Authorization: `Bearer ${channel.key || ''}` }),
-        custom_include_body: JSON.stringify({ reasoning_effort: effort }),
-        ...common,
+  let body: Record<string, unknown>;
+  if (useCustom) {
+    const extraBody: Record<string, unknown> = {};
+    if (effort) extraBody.reasoning_effort = effort;
+    if (hasTools && protocol?.tools) {
+      extraBody.tools = protocol.tools;
+      extraBody.tool_choice = topToolChoice;
+      if (protocol.parallelToolCalls !== undefined) {
+        extraBody.parallel_tool_calls = protocol.parallelToolCalls;
       }
-    : {
-        chat_completion_source: 'openai',
-        reverse_proxy: reverseProxy,
-        proxy_password: channel.key || '',
-        ...common,
-      };
+    }
+    if (protocol?.responseFormat) {
+      extraBody.response_format = protocol.responseFormat;
+    }
+    // excludeParams 同样作用在 custom_include_body 内(例如屏蔽代理不认的 parallel_tool_calls)
+    for (const key of excludedKeys) delete extraBody[key];
+
+    body = {
+      chat_completion_source: 'custom',
+      custom_url: reverseProxy,
+      custom_include_headers: JSON.stringify({ Authorization: `Bearer ${channel.key || ''}` }),
+      ...(Object.keys(extraBody).length > 0 ? { custom_include_body: JSON.stringify(extraBody) } : {}),
+      ...common,
+    };
+  } else {
+    body = {
+      chat_completion_source: 'openai',
+      reverse_proxy: reverseProxy,
+      proxy_password: channel.key || '',
+      ...common,
+    };
+  }
 
   // 排除参数:把用户指定的字段从 body 删掉,规避不接受这些参数的兼容端点报错。
-  // 注:固定路由字段(chat_completion_source/reverse_proxy 等)不应被删,但全凭用户填写,
-  // 这里只做忠实剔除——文案会提示填采样参数名(temperature/max_tokens/...)。
-  for (const p of channel.excludeParams ?? []) {
-    const key = p.trim();
-    if (key) delete body[key];
-  }
+  for (const key of excludedKeys) delete body[key];
   return body;
 }
 
@@ -183,12 +325,23 @@ async function requestCompletionAtUrl(
   reverseProxy: string,
   opts: RequestOptions = {},
 ): Promise<string> {
+  const res = await requestCompletionResultAtUrl(channel, messages, reverseProxy, opts);
+  if (!res.content) throw new ApiError('副 API 返回空内容');
+  return res.content;
+}
+
+async function requestCompletionResultAtUrl(
+  channel: ApiChannel,
+  messages: ChatMsg[],
+  reverseProxy: string,
+  opts: RequestOptions = {},
+): Promise<CompletionResult> {
   const ctx = getContext();
   if (!ctx) throw new ApiError('SillyTavern 上下文不可用');
   if (!channel.url || !channel.model) throw new ApiError('副 API 渠道未配置完整(缺 url 或 model)');
 
   const stream = channel.stream ?? false;
-  const body = buildRequestBody(channel, messages, reverseProxy, stream);
+  const body = buildRequestBody(channel, messages, reverseProxy, stream, opts.protocol);
 
   const timeoutSec = validTimeoutSec(channel.timeoutSec);
   return withTimeout(timeoutSec, opts.signal, '副 API 请求', async signal => {
@@ -204,72 +357,200 @@ async function requestCompletionAtUrl(
       throw new ApiError(`副 API 请求失败 (${resp.status}): ${text.slice(0, 300)}`, resp.status);
     }
 
-    // 流式:按 SSE 增量拼接;非流式:直接解析 JSON。
+    // 流式:按 SSE 增量拼接正文与 tool_calls;非流式:直接解析 JSON。
     if (stream) {
-      const content = await readSseContent(resp);
-      if (!content) throw new ApiError('副 API 返回空内容');
-      return content;
+      const result = await readSseResult(resp);
+      if (!result.content && !result.toolCalls.length) throw new ApiError('副 API 返回空内容');
+      return result;
     }
 
     const data = await resp.json();
     if (data?.error) {
-      throw new ApiError(data.error.message || '副 API 返回错误');
+      throw new ApiError(upstreamErrorMessage(data.error) || '副 API 返回错误');
     }
 
-    const content = extractContent(data);
-    if (!content) throw new ApiError('副 API 返回空内容');
-    return content;
+    const result = extractCompletionResult(data);
+    if (!result.content && !result.toolCalls.length) throw new ApiError('副 API 返回空内容');
+    return result;
   });
 }
 
+function upstreamErrorMessage(err: unknown): string {
+  if (!err) return '';
+  if (typeof err === 'string') return err.slice(0, 300);
+  if (typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.message === 'string' && rec.message.trim()) return rec.message.slice(0, 300);
+    try {
+      return JSON.stringify(err).slice(0, 300);
+    } catch {
+      return '';
+    }
+  }
+  return String(err).slice(0, 300);
+}
+
+/** 规整非流式或尾块里的 tool_calls 数组;缺 id 时补稳定兜底编号。 */
+function normalizeToolCalls(raw: unknown): ToolCall[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ToolCall[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const fn = rec.function;
+    if (!fn || typeof fn !== 'object') continue;
+    const fnRec = fn as Record<string, unknown>;
+    const name = typeof fnRec.name === 'string' ? fnRec.name.trim() : '';
+    if (!name) continue;
+    const rawArgs = fnRec.arguments;
+    const args =
+      typeof rawArgs === 'string'
+        ? rawArgs
+        : rawArgs !== undefined && rawArgs !== null
+          ? JSON.stringify(rawArgs)
+          : '{}';
+    const rawId = typeof rec.id === 'string' ? rec.id.trim() : '';
+    out.push({
+      id: rawId || `call_${out.length}`,
+      type: 'function',
+      function: { name, arguments: args },
+    });
+  }
+  return out;
+}
+
 /**
- * 读取 SSE 流(text/event-stream),拼接 delta.content。
+ * 读取 SSE 流(text/event-stream),同时拼接 delta.content 与按 index 归并的 delta.tool_calls。
  * ST 的 generate 端点在 stream=true 时透传上游 SSE:每行 `data: {json}`,以 `data: [DONE]` 结束。
  */
-async function readSseContent(resp: Response): Promise<string> {
+async function readSseResult(resp: Response): Promise<CompletionResult> {
   const reader = resp.body?.getReader();
   if (!reader) {
     // 无法流式读取(理论上不会):退回当作整体 JSON 处理
     const data = await resp.json().catch(() => null);
-    return data ? extractContent(data) : '';
+    return data ? extractCompletionResult(data) : { content: '', toolCalls: [] };
   }
   const decoder = new TextDecoder();
   let buf = '';
   let out = '';
-  for (; ;) {
+  let finishReason: string | undefined;
+  const toolMap = new Map<number, { id: string; name: string; arguments: string }>();
+  let fallbackToolCalls: ToolCall[] = [];
+
+  const processLine = (rawLine: string) => {
+    const t = rawLine.trim();
+    if (!t || !t.startsWith('data:')) return;
+    const payload = t.slice(5).trim();
+    if (payload === '[DONE]') return;
+    try {
+      const json = JSON.parse(payload);
+      if (json?.error) throw new ApiError(upstreamErrorMessage(json.error) || '副 API 返回错误');
+      const choice = json?.choices?.[0];
+      if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+        finishReason = choice.finish_reason;
+      }
+      const deltaPiece =
+        textOf(choice?.delta?.content) || textOf(choice?.message?.content) || textOf(choice?.text);
+      if (deltaPiece) out += deltaPiece;
+
+      const deltaTools = choice?.delta?.tool_calls;
+      if (Array.isArray(deltaTools)) {
+        for (let arrIdx = 0; arrIdx < deltaTools.length; arrIdx++) {
+          const tc = deltaTools[arrIdx];
+          if (!tc || typeof tc !== 'object') continue;
+          const tcRec = tc as Record<string, unknown>;
+          const incomingId = typeof tcRec.id === 'string' ? tcRec.id : '';
+          let idx: number;
+          if (typeof tcRec.index === 'number' && Number.isInteger(tcRec.index) && tcRec.index >= 0) {
+            idx = tcRec.index;
+          } else {
+            const existing = toolMap.get(arrIdx);
+            // 某些非标代理省略 index 且分块发多个工具调用:新 id 不匹配既有槽位时开新槽
+            idx = existing && incomingId && existing.id && existing.id !== incomingId ? toolMap.size : arrIdx;
+          }
+          let slot = toolMap.get(idx);
+          if (!slot) {
+            slot = { id: '', name: '', arguments: '' };
+            toolMap.set(idx, slot);
+          }
+          if (incomingId) {
+            if (!slot.id) slot.id = incomingId;
+            else if (incomingId !== slot.id) slot.id += incomingId;
+          }
+          const fn = tcRec.function;
+          if (fn && typeof fn === 'object') {
+            const fnRec = fn as Record<string, unknown>;
+            if (typeof fnRec.name === 'string' && fnRec.name) {
+              if (!slot.name) slot.name = fnRec.name;
+              else if (fnRec.name !== slot.name) slot.name += fnRec.name;
+            }
+            if (typeof fnRec.arguments === 'string') {
+              slot.arguments += fnRec.arguments;
+            } else if (fnRec.arguments !== undefined && fnRec.arguments !== null) {
+              slot.arguments += JSON.stringify(fnRec.arguments);
+            }
+          }
+        }
+      }
+
+      if (Array.isArray(choice?.message?.tool_calls) && choice.message.tool_calls.length > 0) {
+        fallbackToolCalls = normalizeToolCalls(choice.message.tool_calls);
+      }
+    } catch (e) {
+      if (e instanceof ApiError) throw e;
+      // 单行解析失败忽略(可能是注释行/心跳)
+    }
+  };
+
+  for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     buf += decoder.decode(value, { stream: true });
     // 按行解析,保留最后一段不完整的行到下次
     const lines = buf.split('\n');
     buf = lines.pop() ?? '';
-    for (const line of lines) {
-      const t = line.trim();
-      if (!t || !t.startsWith('data:')) continue;
-      const payload = t.slice(5).trim();
-      if (payload === '[DONE]') continue;
-      try {
-        const json = JSON.parse(payload);
-        if (json?.error) throw new ApiError(json.error.message || '副 API 返回错误');
-        const delta = json?.choices?.[0]?.delta?.content ?? json?.choices?.[0]?.message?.content ?? json?.choices?.[0]?.text;
-        if (typeof delta === 'string') out += delta;
-      } catch (e) {
-        if (e instanceof ApiError) throw e;
-        // 单行解析失败忽略(可能是注释行/心跳)
-      }
-    }
+    for (const line of lines) processLine(line);
   }
-  return out.trim();
+  buf += decoder.decode();
+  if (buf.trim()) {
+    for (const line of buf.split('\n')) processLine(line);
+  }
+
+  const deltaToolCalls: ToolCall[] = [];
+  const sortedIndices = [...toolMap.keys()].sort((a, b) => a - b);
+  for (const idx of sortedIndices) {
+    const slot = toolMap.get(idx)!;
+    const name = slot.name.trim();
+    if (!name) continue;
+    deltaToolCalls.push({
+      id: slot.id.trim() || `call_${deltaToolCalls.length}`,
+      type: 'function',
+      function: { name, arguments: slot.arguments },
+    });
+  }
+
+  return {
+    content: out.trim(),
+    toolCalls: deltaToolCalls.length > 0 ? deltaToolCalls : fallbackToolCalls,
+    ...(finishReason ? { finishReason } : {}),
+  };
 }
 
-/** 从标准 OpenAI 响应体提取文本 */
-function extractContent(data: any): string {
-  return (
-    data?.choices?.[0]?.message?.content ??
-    data?.choices?.[0]?.text ??
-    data?.content ??
-    ''
-  ).trim();
+/** 从标准 OpenAI 非流式响应体提取文本与 tool_calls */
+function extractCompletionResult(data: unknown): CompletionResult {
+  if (!data || typeof data !== 'object') return { content: '', toolCalls: [] };
+  const rec = data as Record<string, unknown>;
+  const choices = Array.isArray(rec.choices) ? rec.choices : [];
+  const first = choices[0] && typeof choices[0] === 'object' ? (choices[0] as Record<string, unknown>) : undefined;
+  const msg = first?.message && typeof first.message === 'object' ? (first.message as Record<string, unknown>) : undefined;
+  const content = (textOf(msg?.content) || textOf(first?.text) || textOf(rec.content)).trim();
+  const toolCalls = normalizeToolCalls(msg?.tool_calls);
+  const finishReason = typeof first?.finish_reason === 'string' && first.finish_reason ? first.finish_reason : undefined;
+  return {
+    content,
+    toolCalls,
+    ...(finishReason ? { finishReason } : {}),
+  };
 }
 
 /** 把可能是 string / content-parts 数组 / 其他类型的值转成文本;非字符串成分一律丢弃。 */
@@ -310,7 +591,7 @@ export function mainApiAvailable(): boolean {
  * ⚠️ 这条路径的请求体由 ST 构造,带不上 `tool_choice: 'none'`,第三方 fetch 拦截器
  * (如防截断脚本)仍可能改写它。摘要/重摘要尽量指派副 API 渠道,走 buildRequestBody 那条路。
  */
-export async function requestViaMainApi(messages: ChatMsg[], _opts: RequestOptions = {}): Promise<string> {
+export async function requestViaMainApi(messages: TextChatMsg[], _opts: RequestOptions = {}): Promise<string> {
   const ctx = getContext();
   if (typeof ctx?.generateRaw !== 'function') {
     throw new ApiError('当前 ST 版本不支持 generateRaw,无法跟随主 API');
@@ -338,7 +619,7 @@ interface TavernHelperGenerateApi {
     should_stream: boolean;
     should_silence: true;
     should_return_reasoning: true;
-    overrides: { chat_history: { prompts: ChatMsg[]; author_note?: string } };
+    overrides: { chat_history: { prompts: TextChatMsg[]; author_note?: string } };
     custom_api: Record<string, unknown>;
   }): Promise<unknown>;
   stopGenerationById?: (id: string) => boolean;
@@ -900,7 +1181,7 @@ export interface PresetRequestOptions extends RequestOptions {
   /** 指派副渠道时 API 走该渠道;否则跟随主界面 API */
   channel?: ApiChannel | null;
   /** 供世界书关键词扫描的剧情文本;组装后被替换掉,不进最终提示词 */
-  worldInfoScanPrompts?: ChatMsg[];
+  worldInfoScanPrompts?: TextChatMsg[];
   /** 预设提示词定型(即将发出请求)时回调一次 */
   onAssembled?: () => void;
 }
@@ -916,7 +1197,7 @@ export interface PresetRequestOptions extends RequestOptions {
  *    预设前后段(破限、末尾卡 CoT 锁)原样保留;
  * 5. CHAT_COMPLETION_SETTINGS_READY 中清空 assistant_prefill,无 tools 时声明 tool_choice:'none'。
  */
-export async function requestViaPreset(messages: ChatMsg[], opts: PresetRequestOptions = {}): Promise<string> {
+export async function requestViaPreset(messages: TextChatMsg[], opts: PresetRequestOptions = {}): Promise<string> {
   const helper = getTavernHelperGenerate();
   if (!helper) {
     throw new ApiError('预设模式需要安装并启用「酒馆助手」,或在设置里切回独立组装');
@@ -968,11 +1249,12 @@ export async function requestViaPreset(messages: ChatMsg[], opts: PresetRequestO
 
   // 世界书扫描消息不经过 USER_INPUT 正则;没有扫描文本也放一条空占位,保证任何正则配置下都能认领
   const nonEmptyScanPrompts = (opts.worldInfoScanPrompts ?? []).filter(item => item.content.trim().length > 0);
-  const scanPrompts: ChatMsg[] = nonEmptyScanPrompts.length
-    ? nonEmptyScanPrompts.map(item => ({
-        role: item.role,
-        content: `${wiScanMarker}\n${item.content}\n${wiScanEndMarker}`,
-      }))
+  const scanPrompts: TextChatMsg[] = nonEmptyScanPrompts.length
+    ? nonEmptyScanPrompts.map((item): TextChatMsg =>
+        item.role === 'assistant'
+          ? { role: 'assistant', content: `${wiScanMarker}\n${item.content}\n${wiScanEndMarker}` }
+          : { role: item.role, content: `${wiScanMarker}\n${item.content}\n${wiScanEndMarker}` },
+      )
     : [{ role: 'assistant', content: `${wiScanMarker}${wiScanEndMarker}` }];
 
   type RemovableEventSource = NonNullable<typeof context>['eventSource'] & {
@@ -1142,10 +1424,14 @@ export async function requestViaPreset(messages: ChatMsg[], opts: PresetRequestO
 }
 
 /** 任务消息原样分段保留(不拼成一条巨型 system);空内容消息部分接口会拒收,剔除。 */
-function normalizePresetTailMessages(messages: ChatMsg[]): ChatMsg[] {
+function normalizePresetTailMessages(messages: TextChatMsg[]): TextChatMsg[] {
   const nonEmpty = messages.filter(msg => msg.content.trim().length > 0);
   if (nonEmpty.length === 0) return [{ role: 'user', content: '' }];
-  return nonEmpty.map(msg => ({ role: msg.role, content: msg.content }));
+  return nonEmpty.map((msg): TextChatMsg =>
+    msg.role === 'assistant'
+      ? { role: 'assistant', content: msg.content }
+      : { role: msg.role, content: msg.content },
+  );
 }
 
 /**
@@ -1185,7 +1471,7 @@ function rearrangePresetPromptInPlace(
   requestMarker: string,
   wiScanMarker: string,
   wiScanEndMarker: string,
-  tailMessages: ChatMsg[],
+  tailMessages: TextChatMsg[],
   fallbackStripStaleUserInput = false,
 ): boolean {
   if (!eventData || typeof eventData !== 'object') return false;

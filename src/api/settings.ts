@@ -173,6 +173,9 @@ export interface UiPrefs {
 /** 字数详尽档位:detailed=详细(默认),concise=精简(摘要/总结/二次总结字数一并降低)。仅影响内置模板。 */
 export type Verbosity = 'detailed' | 'concise';
 
+/** 副 API 结构化输出协议档位:auto=自动优先工具/JSON;tools=优先工具调用;json=仅 JSON 约束;off=纯文本提示词。 */
+export type StructuredOutputMode = 'auto' | 'tools' | 'json' | 'off';
+
 /**
  * 注入设置:各状态块是否注入**主模型**(生成正文的请求)。
  * 只影响 buildStateInjectionText;副 API 摘要始终看到全量状态、照常记录(防重复记录),不受此影响。
@@ -261,6 +264,8 @@ export interface ApiSettings {
   recentResolvedPlansCount: number;
   /** 摘要/总结失败(请求报错或 JSON 解析失败)的最大重试次数。0=不重试;默认 1(最多再试一次)。 */
   summaryMaxRetries: number;
+  /** 独立副 API 的格式约束策略(主 API 与 ST 预设模式不受影响)。不放进渠道对象,避免兄弟插件同步渠道时洗掉。 */
+  structuredOutputMode: StructuredOutputMode;
   /** 批量补摘:每批最大正文字符数(清洗后)。攒够即切块,控制单次请求规模(防 AI 注意力涣散)。 */
   batchMaxChars: number;
   /** 批量补摘:每批最大楼数兜底。即便字符没到上限,楼数到此也切块。 */
@@ -420,6 +425,7 @@ function defaults(): ApiSettings {
     higherResummaryThreshold: 3,
     recentResolvedPlansCount: 5,
     summaryMaxRetries: 1,
+    structuredOutputMode: 'auto',
     batchMaxChars: 30000,
     batchMaxFloors: 10,
     customStripTags: [],
@@ -534,6 +540,14 @@ function normalize(raw: unknown): ApiSettings {
     Number.isFinite(merged.summaryMaxRetries) && merged.summaryMaxRetries >= 0
       ? Math.floor(merged.summaryMaxRetries)
       : 1;
+  // 格式约束策略:仅四个合法值,旧数据缺失/非法回退 auto
+  merged.structuredOutputMode =
+    merged.structuredOutputMode === 'auto' ||
+    merged.structuredOutputMode === 'tools' ||
+    merged.structuredOutputMode === 'json' ||
+    merged.structuredOutputMode === 'off'
+      ? merged.structuredOutputMode
+      : 'auto';
   // 批量补摘参数:正整数,缺失/非法回退默认值(下限 1,避免 0 导致永不切块/死循环)
   merged.batchMaxChars =
     Number.isFinite(merged.batchMaxChars) && merged.batchMaxChars >= 500
@@ -677,6 +691,7 @@ function applyInto(target: ApiSettings, src: ApiSettings): void {
   target.higherResummaryThreshold = src.higherResummaryThreshold;
   target.recentResolvedPlansCount = src.recentResolvedPlansCount;
   target.summaryMaxRetries = src.summaryMaxRetries;
+  target.structuredOutputMode = src.structuredOutputMode;
   target.batchMaxChars = src.batchMaxChars;
   target.batchMaxFloors = src.batchMaxFloors;
   target.customStripTags = src.customStripTags;

@@ -1,4 +1,4 @@
-import type { ChatMsg } from '@/api/client';
+import type { TextChatMsg } from '@/api/client';
 import {
   bindPresetAssemblyGuards,
   currentPresetAvailable,
@@ -161,13 +161,14 @@ function buildScanText(chat: STMessage[], targets: number[], name1: string, name
 }
 
 /** 同 buildScanText,保留楼层角色;预设模式交给酒馆助手按主聊同款规则激活世界书。 */
-function buildScanPrompts(chat: STMessage[], targets: number[], name1: string, name2: string): ChatMsg[] {
-  const out: ChatMsg[] = [];
+function buildScanPrompts(chat: STMessage[], targets: number[], name1: string, name2: string): TextChatMsg[] {
+  const out: TextChatMsg[] = [];
   for (const i of targets) {
     const m = chat[i];
     if (!m) continue;
     const who = m.is_user ? name1 || 'User' : m.name || name2 || 'Char';
-    out.push({ role: m.is_user ? 'user' : 'assistant', content: `${who}: ${clampToTimeTags(m.mes)}` });
+    const content = `${who}: ${clampToTimeTags(m.mes)}`;
+    out.push(m.is_user ? { role: 'user', content } : { role: 'assistant', content });
   }
   return out;
 }
@@ -979,13 +980,13 @@ async function syncWindowHiddenState(chat: STMessage[]): Promise<void> {
  */
 interface SendOptions {
   /** 预设模式:供世界书关键词扫描的剧情楼层 */
-  worldInfoScanPrompts?: ChatMsg[];
+  worldInfoScanPrompts?: TextChatMsg[];
   /** 预设模式:提示词定型、即将发请求时回调 */
   onAssembled?: () => void;
 }
 
 interface Sender {
-  send: (messages: ChatMsg[], opts?: SendOptions) => Promise<string>;
+  send: (messages: TextChatMsg[], opts?: SendOptions) => Promise<string>;
   label: string;
   /** 借 ST 预设组装:破限/角色卡/人设/世界书由预设提供,任务消息只放本插件自己的部分 */
   preset: boolean;
@@ -1024,7 +1025,7 @@ function resolveSender(task: TaskType): Sender | { error: string } {
 }
 
 /** 预设模式的任务消息:切换头 + 本插件任务正文 + 收尾指令(破限/设定类交给预设,不重复附加)。 */
-function presetTaskMessages(body: ChatMsg[]): ChatMsg[] {
+function presetTaskMessages(body: TextChatMsg[]): TextChatMsg[] {
   return [
     { role: 'system', content: PRESET_TASK_SWITCH },
     ...body,
@@ -1039,7 +1040,7 @@ function presetTaskMessages(body: ChatMsg[]): ChatMsg[] {
  */
 async function sendAndParse<T>(
   send: Sender['send'],
-  messages: ChatMsg[],
+  messages: TextChatMsg[],
   parse: (raw: string) => T,
   sendOpts?: SendOptions,
 ): Promise<T> {
@@ -1256,7 +1257,7 @@ async function summarizeFloorWork(
   });
 
   const checklist = buildSummaryThinking(ctx.name1, !!knowledgeShown);
-  let messages: ChatMsg[] = [];
+  let messages: TextChatMsg[] = [];
   const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
   if (jb) messages.push({ role: 'system', content: jb });
   if (charCard) messages.push({ role: 'system', content: buildCharCardSystem(charCard) });
@@ -1426,7 +1427,7 @@ async function summarizeBatchWork(
   });
 
   const checklist = buildBatchThinking(block.length);
-  let messages: ChatMsg[] = [];
+  let messages: TextChatMsg[] = [];
   const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
   if (jb) messages.push({ role: 'system', content: jb });
   if (charCard) messages.push({ role: 'system', content: buildCharCardSystem(charCard) });
@@ -1691,7 +1692,7 @@ export async function checkResummary(): Promise<number> {
 
     try {
       const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
-      let messages: ChatMsg[] = [];
+      let messages: TextChatMsg[] = [];
       if (jb) messages.push({ role: 'system', content: jb });
       // 自定义模板已自带全部补充段时 system 为空;空内容消息部分接口会拒收
       if (prompt.system) messages.push({ role: 'system', content: prompt.system });
@@ -1854,7 +1855,7 @@ export async function summarizeSelected(nodeIds: string[]): Promise<{ made: numb
   engineState.lastError = '';
   try {
     const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
-    let messages: ChatMsg[] = [];
+    let messages: TextChatMsg[] = [];
     if (jb) messages.push({ role: 'system', content: jb });
     // 同自动压缩:system 可能为空,空消息不发
     if (prompt.system) messages.push({ role: 'system', content: prompt.system });

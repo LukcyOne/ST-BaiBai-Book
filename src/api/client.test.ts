@@ -3,7 +3,18 @@ import type { ApiChannel } from '@/api/settings';
 import * as context from '@/st/context';
 import type { STContext } from '@/st/context';
 import { RESUMMARY_THINKING_CHECKLIST } from '@/memory/prompts';
-import { buildRequestBody, requestCompletion } from './client';
+import {
+  ApiError,
+  buildRequestBody,
+  endpointCapabilityKey,
+  isCapabilityUnsupported,
+  isProtocolUnsupportedError,
+  markCapabilityUnsupported,
+  requestCompletion,
+  requestCompletionResult,
+  resetCapabilityCache,
+  type ToolDefinition,
+} from './client';
 
 const channel: ApiChannel = {
   id: 'ch1',
@@ -17,6 +28,20 @@ const channel: ApiChannel = {
   stream: false,
   excludeParams: [],
   reasoningEffort: '',
+};
+
+const sampleTool: ToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'record_summary',
+    description: 'Record floor summary',
+    parameters: {
+      type: 'object',
+      properties: { summary: { type: 'string' } },
+      required: ['summary'],
+      additionalProperties: false,
+    },
+  },
 };
 
 describe('buildRequestBody:思考强度与两条源分支', () => {
@@ -91,6 +116,86 @@ describe('buildRequestBody:思考强度与两条源分支', () => {
   });
 });
 
+describe('buildRequestBody:tools 与 response_format 透传', () => {
+  const msgs = [{ role: 'user' as const, content: 'summarize' }];
+
+  it('带 tools 时切 custom 源,顶层 tool_choice 与 custom_include_body 保持一致', () => {
+    const body = buildRequestBody(channel, msgs, 'https://api.example.com/v1', false, {
+      tools: [sampleTool],
+      toolChoice: 'required',
+      parallelToolCalls: true,
+    });
+    expect(body.chat_completion_source).toBe('custom');
+    expect(body.custom_url).toBe('https://api.example.com/v1');
+    expect(body.tool_choice).toBe('required');
+    expect(JSON.parse(body.custom_include_body as string)).toEqual({
+      tools: [sampleTool],
+      tool_choice: 'required',
+      parallel_tool_calls: true,
+    });
+  });
+
+  it('带 response_format(json_schema / json_object) 时走 custom 源并保持 tool_choice:none', () => {
+    const schemaFmt = {
+      type: 'json_schema' as const,
+      json_schema: {
+        name: 'bbs_resummary',
+        strict: true,
+        schema: { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'], additionalProperties: false },
+      },
+    };
+    const b1 = buildRequestBody(channel, msgs, 'https://api.example.com/v1', false, { responseFormat: schemaFmt });
+    expect(b1.chat_completion_source).toBe('custom');
+    expect(b1.tool_choice).toBe('none');
+    expect(JSON.parse(b1.custom_include_body as string)).toEqual({ response_format: schemaFmt });
+
+    const b2 = buildRequestBody(channel, msgs, 'https://api.example.com/v1', false, {
+      responseFormat: { type: 'json_object' },
+    });
+    expect(b2.chat_completion_source).toBe('custom');
+    expect(b2.tool_choice).toBe('none');
+    expect(JSON.parse(b2.custom_include_body as string)).toEqual({ response_format: { type: 'json_object' } });
+  });
+
+  it('reasoningEffort 与 tools 同时启用时一并写进 custom_include_body', () => {
+    const body = buildRequestBody(
+      { ...channel, reasoningEffort: 'medium' },
+      msgs,
+      'https://api.example.com/v1',
+      false,
+      { tools: [sampleTool], parallelToolCalls: true },
+    );
+    expect(body.tool_choice).toBe('auto');
+    expect(JSON.parse(body.custom_include_body as string)).toEqual({
+      reasoning_effort: 'medium',
+      tools: [sampleTool],
+      tool_choice: 'auto',
+      parallel_tool_calls: true,
+    });
+  });
+
+  it('excludeParams 同时剔除顶层字段与 custom_include_body 内的字段', () => {
+    const body = buildRequestBody(
+      { ...channel, excludeParams: ['parallel_tool_calls', 'presence_penalty'] },
+      msgs,
+      'https://api.example.com/v1',
+      false,
+      { tools: [sampleTool], parallelToolCalls: true },
+    );
+    expect(body.presence_penalty).toBeUndefined();
+    expect(JSON.parse(body.custom_include_body as string)).toEqual({
+      tools: [sampleTool],
+      tool_choice: 'auto',
+    });
+  });
+
+  it('空 tools 且无 responseFormat 时维持 openai 源', () => {
+    const body = buildRequestBody(channel, msgs, 'https://api.example.com/v1', false, { tools: [] });
+    expect(body.chat_completion_source).toBe('openai');
+    expect(body.tool_choice).toBe('none');
+  });
+});
+
 describe('visible compression audit transport', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -120,5 +225,210 @@ describe('visible compression audit transport', () => {
     expect(body.messages[0]).toEqual(messages[0]);
     expect(body.messages).toContainEqual({ role: 'system', content: RESUMMARY_THINKING_CHECKLIST });
     expect(messages).toHaveLength(3);
+  });
+});
+
+describe('requestCompletionResult:tool_calls 解析(非流式与 SSE 流式)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function mockStContext() {
+    vi.spyOn(context, 'getContext').mockReturnValue({
+      getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+    } as unknown as STContext);
+  }
+
+  it('非流式:content 为 null 但有 tool_calls 时正常返回,缺失 id 自动补稳定编号', async () => {
+    mockStContext();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({
+          choices: [
+            {
+              finish_reason: 'tool_calls',
+              message: {
+                content: null,
+                tool_calls: [
+                  { type: 'function', function: { name: 'record_summary', arguments: '{"summary":"进入档案室"}' } },
+                  { id: 'call_items', type: 'function', function: { name: 'update_items', arguments: { add: [{ name: '钥匙', qty: 1 }] } } },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    );
+
+    const res = await requestCompletionResult(channel, [{ role: 'user', content: 'hi' }], {
+      protocol: { tools: [sampleTool] },
+    });
+    expect(res).toEqual({
+      content: '',
+      finishReason: 'tool_calls',
+      toolCalls: [
+        { id: 'call_0', type: 'function', function: { name: 'record_summary', arguments: '{"summary":"进入档案室"}' } },
+        { id: 'call_items', type: 'function', function: { name: 'update_items', arguments: '{"add":[{"name":"钥匙","qty":1}]}' } },
+      ],
+    });
+  });
+
+  it('非流式:content 与 tool_calls 都为空时仍抛 ApiError', async () => {
+    mockStContext();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({ choices: [{ message: { content: null, tool_calls: [] } }] }),
+      ),
+    );
+
+    await expect(requestCompletionResult(channel, [{ role: 'user', content: 'hi' }])).rejects.toThrow(
+      '副 API 返回空内容',
+    );
+  });
+
+  it('流式 SSE:同流拼接 <thinking> 正文与 2 个并行 delta.tool_calls 分片', async () => {
+    mockStContext();
+    const chunks = [
+      { choices: [{ delta: { content: '<thinking>核对' } }] },
+      { choices: [{ delta: { content: '物品</thinking>' } }] },
+      {
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                { index: 0, id: 'tc_a', type: 'function', function: { name: 'record_summary', arguments: '{"summary":' } },
+              ],
+            },
+          },
+        ],
+      },
+      {
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                { index: 1, id: 'tc_b', type: 'function', function: { name: 'update_items', arguments: '{"add":[' } },
+                { index: 0, function: { arguments: '"拿到黄铜钥匙"}' } },
+              ],
+            },
+          },
+        ],
+      },
+      {
+        choices: [
+          {
+            finish_reason: 'tool_calls',
+            delta: {
+              tool_calls: [
+                { index: 1, function: { arguments: '{"name":"黄铜钥匙","qty":1}]}' } },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+    const sse = chunks.map(c => `data: ${JSON.stringify(c)}\n\n`).join('') + 'data: [DONE]\n\n';
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(new Response(sse)));
+
+    const res = await requestCompletionResult(
+      { ...channel, stream: true },
+      [{ role: 'user', content: 'hi' }],
+      { protocol: { tools: [sampleTool], parallelToolCalls: true } },
+    );
+    expect(res).toEqual({
+      content: '<thinking>核对物品</thinking>',
+      finishReason: 'tool_calls',
+      toolCalls: [
+        { id: 'tc_a', type: 'function', function: { name: 'record_summary', arguments: '{"summary":"拿到黄铜钥匙"}' } },
+        { id: 'tc_b', type: 'function', function: { name: 'update_items', arguments: '{"add":[{"name":"黄铜钥匙","qty":1}]}' } },
+      ],
+    });
+  });
+
+  it('流式 SSE:末块通过 message.tool_calls 返回时也能兜底提取', async () => {
+    mockStContext();
+    const sse =
+      `data: ${JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'tool_calls',
+            message: {
+              content: null,
+              tool_calls: [{ id: 'tc_final', type: 'function', function: { name: 'record_summary', arguments: '{"summary":"ok"}' } }],
+            },
+          },
+        ],
+      })}\n\ndata: [DONE]\n\n`;
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(new Response(sse)));
+
+    const res = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(res.content).toBe('');
+    expect(res.toolCalls).toEqual([
+      { id: 'tc_final', type: 'function', function: { name: 'record_summary', arguments: '{"summary":"ok"}' } },
+    ]);
+  });
+});
+
+describe('端点协议能力缓存与错误识别', () => {
+  afterEach(() => {
+    resetCapabilityCache();
+  });
+
+  it('识别 400/422/501 及 ST 代理 200 包装的协议不支持报错', () => {
+    expect(
+      isProtocolUnsupportedError(new ApiError('副 API 请求失败 (400): tools is not supported for this model', 400), 'tools'),
+    ).toBe(true);
+    expect(
+      isProtocolUnsupportedError(
+        new ApiError('副 API 请求失败 (422): {"detail":[{"type":"extra_forbidden","loc":["body","parallel_tool_calls"]}]}', 422),
+        'tools',
+      ),
+    ).toBe(true);
+    expect(
+      isProtocolUnsupportedError(
+        new ApiError('副 API 请求失败 (400): response_format type json_schema is not supported', 400),
+        'jsonSchema',
+      ),
+    ).toBe(true);
+    expect(
+      isProtocolUnsupportedError(
+        new ApiError('This model does not support response_format json_object'),
+        'jsonObject',
+      ),
+    ).toBe(true);
+    expect(
+      isProtocolUnsupportedError(new ApiError('副 API 请求失败 (400): Unsupported parameter', 400), 'tools'),
+    ).toBe(true);
+  });
+
+  it('绝不将 401/403/429/5xx/超时/中止/无关参数报错误判为协议不支持', () => {
+    expect(isProtocolUnsupportedError(new ApiError('副 API 请求失败 (401): Invalid API key', 401), 'tools')).toBe(false);
+    expect(isProtocolUnsupportedError(new ApiError('副 API 请求失败 (403): Forbidden tools access', 403), 'tools')).toBe(false);
+    expect(isProtocolUnsupportedError(new ApiError('副 API 请求失败 (429): Rate limit exceeded', 429), 'jsonSchema')).toBe(false);
+    expect(isProtocolUnsupportedError(new ApiError('副 API 请求失败 (500): tools handler crashed', 500), 'tools')).toBe(false);
+    expect(isProtocolUnsupportedError(new ApiError('副 API 请求超时(>60秒)'), 'tools')).toBe(false);
+    expect(isProtocolUnsupportedError(new DOMException('Aborted', 'AbortError'), 'jsonObject')).toBe(false);
+    expect(
+      isProtocolUnsupportedError(new ApiError('副 API 请求失败 (400): Unsupported parameter: temperature', 400), 'tools'),
+    ).toBe(false);
+    expect(
+      isProtocolUnsupportedError(new ApiError('副 API 请求失败 (400): json_schema is not supported', 400), 'tools'),
+    ).toBe(false);
+  });
+
+  it('能力缓存按规范化 url + model 隔离,并支持清空', () => {
+    expect(endpointCapabilityKey('https://api.example.com/', ' gpt-4o ')).toBe(
+      endpointCapabilityKey('https://api.example.com/v1/chat/completions', 'gpt-4o'),
+    );
+    expect(isCapabilityUnsupported('https://api.example.com', 'm1', 'tools')).toBe(false);
+    markCapabilityUnsupported('https://api.example.com/v1', 'm1', 'tools');
+    expect(isCapabilityUnsupported('https://api.example.com', ' m1 ', 'tools')).toBe(true);
+    expect(isCapabilityUnsupported('https://api.example.com', 'm1', 'jsonObject')).toBe(false);
+    expect(isCapabilityUnsupported('https://api.example.com', 'm2', 'tools')).toBe(false);
+    resetCapabilityCache();
+    expect(isCapabilityUnsupported('https://api.example.com', 'm1', 'tools')).toBe(false);
   });
 });
