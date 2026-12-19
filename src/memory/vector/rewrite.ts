@@ -103,7 +103,7 @@ function findSnapshotCut(chat: STMessage[], windowStart: number): number {
 }
 
 /**
- * 构造发给 rewrite 模型的消息序列。
+ * 构造发给 rewrite 模型的消息前缀(调用方按输出档位再追加结尾 user 提示词)。
  *
  * ⚠️ 许多向量渠道要求 system 消息**仅允许出现在数组最开头**,中间不得再有 system。
  * 故对齐 Horae 的形态:**开头唯一一条 system + 中间纯 user/assistant 对话 + 结尾一条 user**。
@@ -111,7 +111,7 @@ function findSnapshotCut(chat: STMessage[], windowStart: number): number {
  *  - 状态快照不独立成 system,而是**拼进对话消息正文**(放在 cut 点前一条之后、洞楼之前),
  *    保持中间无 system,从而兼容「system 只能在开头」的渠道。
  */
-function buildMessages(chat: STMessage[]): TextChatMsg[] {
+function buildMessagePrefix(chat: STMessage[]): TextChatMsg[] {
   const windowStart = resolveKeepStart(chat);
   const cut = findSnapshotCut(chat, windowStart);
 
@@ -160,9 +160,6 @@ function buildMessages(chat: STMessage[]): TextChatMsg[] {
   }
 
   for (const c of convo) messages.push({ role: c.role, content: c.content });
-
-  // 收尾提示词
-  messages.push({ role: 'user', content: QUERY_REWRITE_TAIL });
   return messages;
 }
 
@@ -236,7 +233,7 @@ export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult>
   const chat = ctx?.chat ?? [];
   if (!ctx || !chat.length) throw new Error('无对话上下文可重写');
 
-  const baseMessages = buildMessages(chat);
+  const messagePrefix = buildMessagePrefix(chat);
   const tiers: Array<'jsonSchema' | 'jsonObject' | 'text'> =
     apiSettings.structuredOutputMode !== 'off' ? ['jsonSchema', 'jsonObject', 'text'] : ['text'];
   const probedCaps: Array<'jsonSchema' | 'jsonObject'> = [];
@@ -244,13 +241,10 @@ export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult>
   for (const tier of tiers) {
     if (tier !== 'text' && isCapabilityUnsupported(baseUrl, ep.model, tier, capScope)) continue;
 
-    // 保持「开头唯一 system + 末尾 user」布局:JSON 档位替换末尾纯文本格式要求,避免与 JSON 约束互斥。
-    const reqMessages: TextChatMsg[] =
-      tier === 'text'
-        ? baseMessages
-        : baseMessages.map((msg, idx) =>
-            idx === baseMessages.length - 1 ? { role: 'user', content: QUERY_REWRITE_JSON_TAIL } : msg,
-          );
+    const reqMessages: TextChatMsg[] = [
+      ...messagePrefix,
+      { role: 'user', content: tier === 'text' ? QUERY_REWRITE_TAIL : QUERY_REWRITE_JSON_TAIL },
+    ];
 
     const extraBody: Record<string, unknown> = { enable_thinking: false };
     if (tier === 'jsonSchema') extraBody.response_format = QUERY_REWRITE_RESPONSE_FORMAT;

@@ -2118,12 +2118,13 @@ export function mergeAndValidateSummaryToolCalls(
     if (parsed) {
       const enriched: Record<string, unknown> = { ...parsed };
       if (priorRecord) {
-        if (!nonEmptyString(enriched.summary) && priorRecord.summary) enriched.summary = priorRecord.summary;
-        if (!nonEmptyString(enriched.timeStart) && priorRecord.timeStart) enriched.timeStart = priorRecord.timeStart;
-        if (!nonEmptyString(enriched.timeEnd) && priorRecord.timeEnd) enriched.timeEnd = priorRecord.timeEnd;
+        const isBlank = (v: unknown) => v === undefined || v === null || (typeof v === 'string' && !v.trim());
+        if (isBlank(enriched.summary) && priorRecord.summary) enriched.summary = priorRecord.summary;
+        if (isBlank(enriched.timeStart) && priorRecord.timeStart) enriched.timeStart = priorRecord.timeStart;
+        if (isBlank(enriched.timeEnd) && priorRecord.timeEnd) enriched.timeEnd = priorRecord.timeEnd;
         const parsedLoc = nonEmptyString(enriched.location);
         const locationChanged = Boolean(parsedLoc && parsedLoc !== priorRecord.location);
-        if (!parsedLoc && priorRecord.location) enriched.location = priorRecord.location;
+        if (isBlank(enriched.location) && priorRecord.location) enriched.location = priorRecord.location;
         if (
           (enriched.locationPath === undefined || enriched.locationPath === null) &&
           !locationChanged &&
@@ -2438,10 +2439,6 @@ export function sanitizeRewriteText(text: string, maxLen: number): string {
     .slice(0, maxLen);
 }
 
-/**
- * 解析查询重写的 JSON 格式响应({"intent":"...","queries":["..."]},并兼容 {"INTENT":"...","Q1":"..."} 键名)。
- * 不是合法对象或缺少任何查询时返回 null,由调用方无感回退到 INTENT:/Q: 行解析。
- */
 export function parseQueryRewriteJson(
   raw: string,
   limits: { maxQueries?: number; maxIntentLen?: number; maxQueryLen?: number } = {},
