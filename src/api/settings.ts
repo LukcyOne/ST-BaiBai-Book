@@ -1090,10 +1090,12 @@ let lastCapabilityConfigFingerprint = '';
 function capabilityConfigFingerprint(): string {
   return JSON.stringify({
     mode: apiSettings.structuredOutputMode,
-    channels: apiSettings.channels.map(c => [c.url, c.model, c.excludeParams, c.reasoningEffort, c.stream]),
+    channels: apiSettings.channels.map(c => [c.url, c.key, c.model, c.excludeParams, c.reasoningEffort, c.stream]),
     vector: [
       apiSettings.vector.embedding.url,
+      apiSettings.vector.embedding.key,
       apiSettings.vector.queryRewrite.url,
+      apiSettings.vector.queryRewrite.key,
       apiSettings.vector.queryRewrite.model,
     ],
   });

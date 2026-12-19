@@ -97,16 +97,63 @@ function alternateUrl(url: string): string {
 
 const unsupportedCapabilities = new Map<string, Set<EndpointCapabilityKey>>();
 
-export function endpointCapabilityKey(url: string, model: string): string {
-  return `${normalizeUrl(url)}::${model.trim()}`;
+function hashScopeToken(raw: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < raw.length; i++) {
+    h ^= raw.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16);
 }
 
-export function isCapabilityUnsupported(url: string, model: string, cap: EndpointCapabilityKey): boolean {
-  return unsupportedCapabilities.get(endpointCapabilityKey(url, model))?.has(cap) ?? false;
+export function isProtocolExcluded(
+  channel: Pick<ApiChannel, 'excludeParams'>,
+  key: 'tools' | 'response_format',
+): boolean {
+  return (channel.excludeParams ?? []).some(p => p.trim() === key);
 }
 
-export function markCapabilityUnsupported(url: string, model: string, cap: EndpointCapabilityKey): void {
-  const key = endpointCapabilityKey(url, model);
+export function channelCapabilityScope(
+  channel: Pick<ApiChannel, 'key' | 'excludeParams' | 'stream' | 'reasoningEffort'>,
+): string {
+  const excluded = (channel.excludeParams ?? [])
+    .map(p => p.trim())
+    .filter(Boolean)
+    .sort()
+    .join(',');
+  return [
+    hashScopeToken((channel.key || '').trim()),
+    channel.stream ? '1' : '0',
+    (channel.reasoningEffort || '').trim(),
+    excluded,
+  ].join('|');
+}
+
+export function rewriteCapabilityScope(key: string): string {
+  return `rewrite|${hashScopeToken((key || '').trim())}`;
+}
+
+export function endpointCapabilityKey(url: string, model: string, scope = ''): string {
+  const base = `${normalizeUrl(url)}::${model.trim()}`;
+  return scope ? `${base}::${scope}` : base;
+}
+
+export function isCapabilityUnsupported(
+  url: string,
+  model: string,
+  cap: EndpointCapabilityKey,
+  scope = '',
+): boolean {
+  return unsupportedCapabilities.get(endpointCapabilityKey(url, model, scope))?.has(cap) ?? false;
+}
+
+export function markCapabilityUnsupported(
+  url: string,
+  model: string,
+  cap: EndpointCapabilityKey,
+  scope = '',
+): void {
+  const key = endpointCapabilityKey(url, model, scope);
   let caps = unsupportedCapabilities.get(key);
   if (!caps) {
     caps = new Set();
@@ -121,9 +168,9 @@ export function resetCapabilityCache(): void {
 
 const PROTOCOL_REJECT_STATUSES = new Set([400, 404, 422, 501]);
 const NON_PROTOCOL_ERROR_RE =
-  /超时|timed?\s*out|aborted|unauthorized|authentication\s+failed|auth[\s_-]*failed|invalid[\s_-]*(?:api[\s_-]*key|token)|incorrect[\s_-]*api[\s_-]*key|permission\s+denied|rate\s*limit|too\s+many\s+requests|insufficient[\s_-]*(quota|balance|credit)|context\s*length|maximum\s+context|返回空内容/i;
+  /超时|timed?\s*out|aborted|unauthorized|authentication\s+failed|auth[\s_-]*failed|invalid[\s_-]*(?:api[\s_-]*key|token)|incorrect[\s_-]*api[\s_-]*key|permission\s+denied|rate\s*limit|too\s+many\s+requests|insufficient[\s_-]*(quota|balance|credit)|context\s*length|maximum\s+context|返回空内容|model\s+['"`][^'"`]+['"`]\s+(?:not\s+found|is\s+not\s+available|does\s+not\s+exist)/i;
 const REJECTION_CUE_RE =
-  /not\s+support|unsupported|does\s+not\s+support|doesn'?t\s+support|invalid|unknown|unrecognized|unexpected|disallowed|forbidden|extra_forbidden|not\s+allowed|not\s+permitted|must\s+be|only\s+support|not\s+available|not\s+implemented|不支持|不允许|无效|未启用/i;
+  /not\s+support|unsupported|does\s+not\s+support|doesn'?t\s+support|no\s+endpoints?\s+found\s+that\s+support|invalid|unknown|unrecognized|unexpected|disallowed|forbidden|extra_forbidden|not\s+allowed|not\s+permitted|must\s+be|only\s+support|not\s+available|not\s+implemented|不支持|不允许|无效|未启用/i;
 const GENERIC_UNKNOWN_PARAM_RE =
   /\b(unsupported\s+parameter|extra_forbidden|unknown\s+field|unrecognized\s+request\s+argument|extra\s+inputs\s+are\s+not\s+permitted)\b/i;
 const UNRELATED_PARAM_RE =
@@ -137,7 +184,7 @@ const CAPABILITY_KEYWORD_RE: Record<EndpointCapabilityKey, RegExp> = {
 };
 
 const AMBIGUOUS_PROXY_STATUS_TEXT_RE =
-  /^(?:[^:：\n]+[:：]\s*)?(?:bad\s+request|unprocessable\s+(?:entity|content)|not\s+implemented|unknown\s+error\s+occurred)$/i;
+  /^(?:[^:：\n]+[:：]\s*)?(?:bad\s+request|unprocessable\s+(?:entity|content)|not\s+implemented)$/i;
 
 /**
  * 判断异常是否属于端点明确拒绝某项结构化协议(tools / json_schema / json_object)。
@@ -154,6 +201,9 @@ export function isProtocolUnsupportedError(err: unknown, cap: EndpointCapability
   if (CAPABILITY_KEYWORD_RE[cap].test(msg)) {
     return status === 501 || REJECTION_CUE_RE.test(msg);
   }
+  if (status === 501 && !UNRELATED_PARAM_RE.test(msg)) {
+    return true;
+  }
   if (status !== undefined && GENERIC_UNKNOWN_PARAM_RE.test(msg) && !UNRELATED_PARAM_RE.test(msg)) {
     return true;
   }
@@ -162,7 +212,7 @@ export function isProtocolUnsupportedError(err: unknown, cap: EndpointCapability
 
 /**
  * ST 非流式 /generate 遇到上游错误时会吞掉原始响应体,仅以 HTTP 200 返回 statusText。
- * 识别 400/422/501/空 statusText 对应的模糊错误,供调用方探测降级并在低档成功后才缓存能力。
+ * 识别 400/422/501 对应的模糊错误,供调用方探测降级并在低档成功后才缓存能力。
  */
 export function isAmbiguousProxyProtocolError(err: unknown): boolean {
   if (!(err instanceof ApiError) || err.status !== undefined) return false;
@@ -170,8 +220,11 @@ export function isAmbiguousProxyProtocolError(err: unknown): boolean {
   return Boolean(msg) && AMBIGUOUS_PROXY_STATUS_TEXT_RE.test(msg);
 }
 
-export interface RequestOptions {
+export interface SignalOptions {
   signal?: AbortSignal;
+}
+
+export interface RequestOptions extends SignalOptions {
   protocol?: CompletionProtocolOptions;
 }
 
@@ -373,7 +426,7 @@ async function requestCompletionResultAtUrl(
 
     const data = await resp.json();
     if (data?.error) {
-      throw new ApiError(upstreamErrorMessage(data.error) || '副 API 返回错误');
+      throw new ApiError(upstreamErrorMessage(data.error, data.message) || '副 API 返回错误');
     }
 
     const result = extractCompletionResult(data);
@@ -382,12 +435,24 @@ async function requestCompletionResultAtUrl(
   });
 }
 
-export function upstreamErrorMessage(err: unknown): string {
+export function upstreamErrorMessage(err: unknown, fallbackMessage?: unknown): string {
   if (!err) return '';
+  if (typeof err === 'boolean') {
+    return typeof fallbackMessage === 'string' ? fallbackMessage.trim().slice(0, 300) : '';
+  }
   if (typeof err === 'string') return err.slice(0, 300);
   if (typeof err === 'object') {
     const rec = err as Record<string, unknown>;
-    if (typeof rec.message === 'string' && rec.message.trim()) return rec.message.slice(0, 300);
+    if (typeof rec.message === 'string' && rec.message.trim()) {
+      const base = rec.message.trim();
+      const lower = base.toLowerCase();
+      const parts = [base];
+      for (const field of ['param', 'code'] as const) {
+        const val = typeof rec[field] === 'string' ? rec[field].trim() : '';
+        if (val && !lower.includes(val.toLowerCase())) parts.push(`${field}=${val}`);
+      }
+      return parts.join(' ').slice(0, 300);
+    }
     try {
       return JSON.stringify(err).slice(0, 300);
     } catch {
@@ -461,19 +526,36 @@ interface SseToolSlot {
   arguments: string;
 }
 
+function extractNonSseJsonResult(data: unknown): CompletionResult {
+  if (data && typeof data === 'object') {
+    const rec = data as Record<string, unknown>;
+    if (rec.error) {
+      throw new ApiError(upstreamErrorMessage(rec.error, rec.message) || '副 API 返回错误');
+    }
+  }
+  return extractCompletionResult(data);
+}
+
 /**
  * ST 的 generate 端点在 stream=true 时透传上游 SSE:每行 `data: {json}`,以 `data: [DONE]` 结束。
  */
 async function readSseResult(resp: Response): Promise<CompletionResult> {
+  const contentType = (resp.headers?.get?.('content-type') ?? '').toLowerCase();
+  if (contentType.includes('application/json')) {
+    const data = await resp.json().catch(() => null);
+    return data ? extractNonSseJsonResult(data) : { content: '', toolCalls: [] };
+  }
   const reader = resp.body?.getReader();
   if (!reader) {
-    // 无法流式读取(理论上不会):退回当作整体 JSON 处理
     const data = await resp.json().catch(() => null);
-    return data ? extractCompletionResult(data) : { content: '', toolCalls: [] };
+    return data ? extractNonSseJsonResult(data) : { content: '', toolCalls: [] };
   }
   const decoder = new TextDecoder();
   let buf = '';
+  let nonSseRaw = '';
+  let sawSseData = false;
   let out = '';
+  let fallbackContent = '';
   let finishReason: string | undefined;
   const slots: SseToolSlot[] = [];
   const slotByIndex = new Map<number, number>();
@@ -488,25 +570,42 @@ async function readSseResult(resp: Response): Promise<CompletionResult> {
     return pos;
   };
 
+  const startsNewCallOnSlot = (existing: SseToolSlot, incomingId: string, incomingName: string): boolean => {
+    if (incomingId && existing.id && existing.id !== incomingId) return true;
+    if (incomingName && existing.name && existing.arguments.length > 0 && incomingName !== existing.name) {
+      return true;
+    }
+    return false;
+  };
+
   const processLine = (rawLine: string) => {
     const t = rawLine.trim();
-    if (!t || !t.startsWith('data:')) return;
+    if (!t) return;
+    if (!t.startsWith('data:')) {
+      if (!sawSseData && nonSseRaw.length < 1_000_000) nonSseRaw += `${t}\n`;
+      return;
+    }
+    sawSseData = true;
     const payload = t.slice(5).trim();
     if (payload === '[DONE]') return;
     try {
       const json = JSON.parse(payload);
-      if (json?.error) throw new ApiError(upstreamErrorMessage(json.error) || '副 API 返回错误');
+      if (json?.error) throw new ApiError(upstreamErrorMessage(json.error, json.message) || '副 API 返回错误');
       const choice = json?.choices?.[0];
       if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
         finishReason = choice.finish_reason;
       }
-      const deltaPiece =
-        choice?.delta && typeof choice.delta === 'object' && 'content' in choice.delta
-          ? textOf(choice.delta.content)
-          : choice?.message && typeof choice.message === 'object' && 'content' in choice.message
-            ? textOf(choice.message.content)
-            : textOf(choice?.text);
-      if (deltaPiece) out += deltaPiece;
+      if (choice?.delta && typeof choice.delta === 'object') {
+        const piece = textOf(choice.delta.content);
+        if (piece) out += piece;
+      } else {
+        const textPiece = textOf(choice?.text);
+        if (textPiece) out += textPiece;
+      }
+      if (choice?.message && typeof choice.message === 'object' && 'content' in choice.message) {
+        const msgPiece = textOf(choice.message.content);
+        if (msgPiece) fallbackContent = msgPiece;
+      }
 
       const deltaTools = choice?.delta?.tool_calls;
       if (Array.isArray(deltaTools)) {
@@ -517,32 +616,37 @@ async function readSseResult(resp: Response): Promise<CompletionResult> {
           const incomingId = typeof tcRec.id === 'string' ? tcRec.id.trim() : '';
           const hasWireIndex =
             typeof tcRec.index === 'number' && Number.isInteger(tcRec.index) && tcRec.index >= 0;
+          const fn = tcRec.function && typeof tcRec.function === 'object'
+            ? (tcRec.function as Record<string, unknown>)
+            : undefined;
+          const incomingName = typeof fn?.name === 'string' ? fn.name : '';
 
           let slotPos: number;
-          if (incomingId && slotById.has(incomingId)) {
-            slotPos = slotById.get(incomingId)!;
-          } else if (hasWireIndex) {
+          if (hasWireIndex) {
             const wireIndex = tcRec.index as number;
             const existingPos = slotByIndex.get(wireIndex);
-            if (existingPos !== undefined) {
-              const existing = slots[existingPos];
-              // 部分兼容代理对同一轮多个工具调用复用 index:0 但带不同 id:按新槽拆开,不拼接旧调用
-              if (incomingId && existing.id && existing.id !== incomingId) {
-                slotPos = allocSlot(wireIndex);
-                slotByIndex.set(wireIndex, slotPos);
-              } else {
-                slotPos = existingPos;
-              }
+            if (existingPos !== undefined && !startsNewCallOnSlot(slots[existingPos], incomingId, incomingName)) {
+              slotPos = existingPos;
             } else {
               slotPos = allocSlot(wireIndex);
               slotByIndex.set(wireIndex, slotPos);
             }
+          } else if (incomingId && slotById.has(incomingId)) {
+            const existingPos = slotById.get(incomingId)!;
+            slotPos = startsNewCallOnSlot(slots[existingPos], incomingId, incomingName)
+              ? allocSlot(slots.length)
+              : existingPos;
           } else if (incomingId) {
             slotPos = allocSlot(slots.length);
           } else if (deltaTools.length === 1 && lastActiveSlot >= 0) {
-            slotPos = lastActiveSlot;
+            slotPos = startsNewCallOnSlot(slots[lastActiveSlot], incomingId, incomingName)
+              ? allocSlot(slots.length)
+              : lastActiveSlot;
           } else if (lastSlotByArrIdx.has(arrIdx)) {
-            slotPos = lastSlotByArrIdx.get(arrIdx)!;
+            const existingPos = lastSlotByArrIdx.get(arrIdx)!;
+            slotPos = startsNewCallOnSlot(slots[existingPos], incomingId, incomingName)
+              ? allocSlot(slots.length)
+              : existingPos;
           } else {
             slotPos = allocSlot(arrIdx);
           }
@@ -555,17 +659,15 @@ async function readSseResult(resp: Response): Promise<CompletionResult> {
           lastSlotByArrIdx.set(arrIdx, slotPos);
           lastActiveSlot = slotPos;
 
-          const fn = tcRec.function;
-          if (fn && typeof fn === 'object') {
-            const fnRec = fn as Record<string, unknown>;
-            if (typeof fnRec.name === 'string' && fnRec.name) {
-              if (!slot.name) slot.name = fnRec.name;
-              else if (fnRec.name !== slot.name) slot.name += fnRec.name;
+          if (fn) {
+            if (incomingName) {
+              if (!slot.name) slot.name = incomingName;
+              else if (incomingName !== slot.name) slot.name += incomingName;
             }
-            if (typeof fnRec.arguments === 'string') {
-              slot.arguments += fnRec.arguments;
-            } else if (fnRec.arguments !== undefined && fnRec.arguments !== null) {
-              slot.arguments += JSON.stringify(fnRec.arguments);
+            if (typeof fn.arguments === 'string') {
+              slot.arguments += fn.arguments;
+            } else if (fn.arguments !== undefined && fn.arguments !== null) {
+              slot.arguments += JSON.stringify(fn.arguments);
             }
           }
         }
@@ -576,22 +678,33 @@ async function readSseResult(resp: Response): Promise<CompletionResult> {
       }
     } catch (e) {
       if (e instanceof ApiError) throw e;
-      // 单行解析失败忽略(可能是注释行/心跳)
     }
   };
 
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    // 按行解析,保留最后一段不完整的行到下次
-    const lines = buf.split('\n');
-    buf = lines.pop() ?? '';
-    for (const line of lines) processLine(line);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+      for (const line of lines) processLine(line);
+    }
+    buf += decoder.decode();
+    if (buf.trim()) {
+      for (const line of buf.split('\n')) processLine(line);
+    }
+  } catch (e) {
+    await reader.cancel().catch(() => {});
+    throw e;
   }
-  buf += decoder.decode();
-  if (buf.trim()) {
-    for (const line of buf.split('\n')) processLine(line);
+
+  if (!sawSseData && nonSseRaw.trim().startsWith('{')) {
+    try {
+      return extractNonSseJsonResult(JSON.parse(nonSseRaw));
+    } catch (e) {
+      if (e instanceof ApiError) throw e;
+    }
   }
 
   const orderedEntries = slots
@@ -602,7 +715,7 @@ async function readSseResult(resp: Response): Promise<CompletionResult> {
   const deltaToolCalls = assignUniqueToolCallIds(orderedEntries);
 
   return {
-    content: out.trim(),
+    content: (out || fallbackContent).trim(),
     toolCalls: deltaToolCalls.length > 0 ? deltaToolCalls : fallbackToolCalls,
     ...(finishReason ? { finishReason } : {}),
   };
@@ -662,7 +775,7 @@ export function mainApiAvailable(): boolean {
  * ⚠️ 这条路径的请求体由 ST 构造,带不上 `tool_choice: 'none'`,第三方 fetch 拦截器
  * (如防截断脚本)仍可能改写它。摘要/重摘要尽量指派副 API 渠道,走 buildRequestBody 那条路。
  */
-export async function requestViaMainApi(messages: TextChatMsg[], _opts: RequestOptions = {}): Promise<string> {
+export async function requestViaMainApi(messages: TextChatMsg[], _opts: SignalOptions = {}): Promise<string> {
   const ctx = getContext();
   if (typeof ctx?.generateRaw !== 'function') {
     throw new ApiError('当前 ST 版本不支持 generateRaw,无法跟随主 API');
@@ -1246,7 +1359,7 @@ function readPresetReasoningEffort(
   return raw;
 }
 
-export interface PresetRequestOptions extends RequestOptions {
+export interface PresetRequestOptions extends SignalOptions {
   /** 指定 ST 预设名;undefined = 主界面当前预设 */
   presetName?: string;
   /** 指派副渠道时 API 走该渠道;否则跟随主界面 API */
