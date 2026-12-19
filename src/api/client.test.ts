@@ -7,12 +7,14 @@ import {
   ApiError,
   buildRequestBody,
   endpointCapabilityKey,
+  isAmbiguousProxyProtocolError,
   isCapabilityUnsupported,
   isProtocolUnsupportedError,
   markCapabilityUnsupported,
   requestCompletion,
   requestCompletionResult,
   resetCapabilityCache,
+  upstreamErrorMessage,
   type ToolDefinition,
 } from './client';
 
@@ -572,5 +574,100 @@ describe('requestCompletionResult:非标代理与流式边界回归', () => {
     const res = await requestCompletionResult(channel, [{ role: 'user', content: 'hi' }]);
     expect(new Set(res.toolCalls.map(t => t.id)).size).toBe(3);
   });
+
+  it('流式渠道收到 HTTP 200 JSON 错误或非 SSE JSON 回复时正确提取错误与内容', async () => {
+    mockStContext();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: { message: 'tools is not supported for this model' } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ choices: [{ message: { content: '{"summary":"fallback"}' } }] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        ),
+    );
+
+    let err: unknown;
+    try {
+      await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as Error).message).toContain('tools is not supported');
+    expect(isProtocolUnsupportedError(err, 'tools')).toBe(true);
+
+    const res = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(res.content).toBe('{"summary":"fallback"}');
+  });
+
+  it('流式 SSE 末块为标准 delta:{} 且附带 message.content 时不重复拼接正文', async () => {
+    mockStContext();
+    const sse = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: '{"summary":"hi"}' } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: {}, message: { content: '{"summary":"hi"}' }, finish_reason: 'stop' }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('');
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(sse)));
+    const res = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(res.content).toBe('{"summary":"hi"}');
+  });
+
+  it('流式 SSE 不同 index 带重复 id 或省略 id 复用 index:0 时均拆成独立工具调用', async () => {
+    mockStContext();
+    const dupIdSse = [
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'record_summary', arguments: '{"summary":"ok"}' } }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 1, id: 'call_1', function: { name: 'update_items', arguments: '{"add":[]}' } }] } }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('');
+    const noIdReusedIndexSse = [
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'record_summary', arguments: '{"summary":"ok"}' } }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'update_items', arguments: '{"add":[]}' } }] } }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(dupIdSse))
+        .mockResolvedValueOnce(new Response(noIdReusedIndexSse)),
+    );
+
+    const r1 = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(r1.toolCalls.map(t => t.function.name)).toEqual(['record_summary', 'update_items']);
+    expect(new Set(r1.toolCalls.map(t => t.id)).size).toBe(2);
+
+    const r2 = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(r2.toolCalls.map(t => t.function.name)).toEqual(['record_summary', 'update_items']);
+    expect(r2.toolCalls.map(t => t.function.arguments)).toEqual(['{"summary":"ok"}', '{"add":[]}']);
+  });
+
+  it('保留结构化错误 param/code,识别布尔 error 与纯 HTTP 501,且不将 Unknown error occurred 当作协议探测错误', async () => {
+    mockStContext();
+    const msg = upstreamErrorMessage({ message: 'Invalid parameter', param: 'tools', code: 'unsupported_parameter' });
+    expect(isProtocolUnsupportedError(new ApiError(msg), 'tools')).toBe(true);
+    expect(isProtocolUnsupportedError(new ApiError('副 API 请求失败 (501): Not Implemented', 501), 'jsonSchema')).toBe(true);
+    expect(
+      isProtocolUnsupportedError(new ApiError('副 API 请求失败 (404): No endpoints found that support tool use', 404), 'tools'),
+    ).toBe(true);
+    expect(
+      isProtocolUnsupportedError(new ApiError("副 API 请求失败 (404): model 'my-tools-model' is not available", 404), 'tools'),
+    ).toBe(false);
+    expect(isAmbiguousProxyProtocolError(new ApiError('Unknown error occurred'))).toBe(false);
+    expect(isAmbiguousProxyProtocolError(new ApiError('Bad Request'))).toBe(true);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ error: true, message: 'Bad Request' })),
+    );
+    await expect(requestCompletionResult(channel, [{ role: 'user', content: 'hi' }])).rejects.toThrow('Bad Request');
+  });
 });
+
 

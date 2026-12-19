@@ -76,6 +76,7 @@ describe('structuredRunner 与 engine 集成', () => {
     resetCapabilityCache();
     Object.assign(settings.apiSettings.prompts, originalPrompts);
     Object.assign(settings.apiSettings, originalSettings);
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -742,7 +743,6 @@ describe('structuredRunner 与 engine 集成', () => {
     expect(JSON.parse(body2.custom_include_body).response_format).toEqual({ type: 'json_object' });
     expect(chat[1].extra?.bbs_leaf?.text).toBe('第一楼探测降级成功。');
     expect(chat[3].extra?.bbs_leaf?.text).toBe('第二楼直接走缓存。');
-    vi.unstubAllGlobals();
   });
 
   it('P0: 所有档位都返回 ST 200 Bad Request 时不污染能力缓存', async () => {
@@ -757,9 +757,9 @@ describe('structuredRunner 与 engine 集成', () => {
 
     await summarizeFloor(1);
 
+    expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'tools')).toBe(false);
     expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'jsonObject')).toBe(false);
-    vi.unstubAllGlobals();
   });
 
   it('修复轮改回正文 JSON 时合并首轮已通过域工具结果而非抹除', async () => {
@@ -992,5 +992,236 @@ describe('structuredRunner 与 engine 集成', () => {
     expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'jsonSchema')).toBe(true);
     expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'jsonObject')).toBe(false);
   });
+
+  it('excludeParams 含 tools 时跳过 tools 档位直达 json_object,不注入工具协议提示', async () => {
+    vi.spyOn(settings, 'getChannelForTask').mockReturnValue({
+      ...secondaryChannel,
+      excludeParams: ['tools'],
+    });
+    const chat = [msg(true), msg(false)];
+    useChat(chat);
+
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      Response.json({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({ summary: '排除 tools 直达 JSON。', timeStart: 't1', timeEnd: 't2' }),
+            },
+          },
+        ],
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await summarizeFloor(1);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const body = JSON.parse(fetchMock.mock.calls[0][1]?.body as string);
+    expect(JSON.parse(body.custom_include_body).response_format).toEqual({ type: 'json_object' });
+    expect(body.messages.at(-1).content).not.toContain('【工具提交协议');
+    expect(chat[1].extra?.bbs_leaf?.text).toBe('排除 tools 直达 JSON。');
+  });
+
+  it('修复轮(attempt > 0)遇到 ST 200 Bad Request 不污染 tools 能力缓存,且坏 arguments 回传前被规整为合法 JSON', async () => {
+    const chat = [msg(true), msg(false)];
+    useChat(chat);
+    const seenBodies: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockImplementationOnce(async (_url, init) => {
+        seenBodies.push(JSON.parse(init?.body as string));
+        return Response.json({
+          choices: [
+            {
+              message: {
+                content: null,
+                tool_calls: [{ id: 'tc_bad', type: 'function', function: { name: 'record_summary', arguments: '{"summary":"截断' } }],
+              },
+            },
+          ],
+        });
+      })
+      .mockImplementationOnce(async (_url, init) => {
+        seenBodies.push(JSON.parse(init?.body as string));
+        return Response.json({ error: { message: 'Bad Request' } });
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await summarizeFloor(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const assistantMsg = (seenBodies[1].messages as Array<{ role: string; tool_calls?: Array<{ function: { arguments: string } }> }>).find(
+      m => m.role === 'assistant',
+    );
+    expect(() => JSON.parse(assistantMsg!.tool_calls![0].function.arguments)).not.toThrow();
+    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'tools')).toBe(false);
+  });
+
+  it('单次瞬时 Unknown error occurred 不永久禁用 tools 能力', async () => {
+    const chat = [msg(true), msg(false)];
+    useChat(chat);
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ error: { message: 'Unknown error occurred' } }))
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [
+            {
+              message: {
+                content: null,
+                tool_calls: [
+                  {
+                    id: 'tc_sum',
+                    type: 'function',
+                    function: {
+                      name: 'record_summary',
+                      arguments: JSON.stringify({ summary: '同档重试成功。', timeStart: 't1', timeEnd: 't2' }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await summarizeFloor(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(JSON.parse(fetchMock.mock.calls[1][1]?.body as string).custom_include_body).tools).toBeDefined();
+    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'tools')).toBe(false);
+    expect(chat[1].extra?.bbs_leaf?.text).toBe('同档重试成功。');
+  });
+
+  it('首轮 contentFallback 失败后次轮工具修复其他域时保留两轮有效成果', async () => {
+    const seedLeaf: LeafExtra = {
+      id: 'leaf-seed-mix',
+      text: '定下取钥匙计划。',
+      delta: { plans: { add: [{ kind: 'plan', content: '拿到黄铜钥匙' }] } },
+      timeStart: '2026/9/10 09:00',
+      timeEnd: '2026/9/10 09:30',
+      createdAt: 1,
+      swipe: 0,
+      v: 1,
+    };
+    const chat = [msg(false, { extra: { bbs_leaf: seedLeaf } }), msg(true), msg(false)];
+    useChat(chat);
+
+    vi.spyOn(client, 'requestCompletionResult')
+      .mockResolvedValueOnce({
+        content: JSON.stringify({
+          summary: '拿到钥匙并完成计划。',
+          timeStart: '2026/9/10 10:00',
+          timeEnd: '2026/9/10 10:05',
+          plans: { resolve: [{ id: 'p99', outcome: 'done' }] },
+        }),
+        toolCalls: [],
+      })
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_plan',
+            type: 'function',
+            function: { name: 'update_plans', arguments: JSON.stringify({ resolve: [{ id: 'p1', outcome: 'done', reason: '已完成' }] }) },
+          },
+        ],
+      });
+
+    await summarizeFloor(2);
+    expect(chat[2].extra?.bbs_leaf?.text).toBe('拿到钥匙并完成计划。');
+    expect(memory.plans[0]).toMatchObject({ status: 'resolved', outcome: 'done' });
+  });
+
+  it('首轮 record_summary 通过且空载荷域工具被拒后,次轮确认无变化(零调用)干净结束', async () => {
+    settings.apiSettings.summaryMaxRetries = 2;
+    const chat = [msg(true), msg(false)];
+    useChat(chat);
+
+    const spy = vi
+      .spyOn(client, 'requestCompletionResult')
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_sum',
+            type: 'function',
+            function: { name: 'record_summary', arguments: JSON.stringify({ summary: '平淡交谈。', timeStart: 't1', timeEnd: 't2' }) },
+          },
+          {
+            id: 'tc_empty',
+            type: 'function',
+            function: { name: 'update_items', arguments: JSON.stringify({ add: [] }) },
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        content: '确认本楼无物品变更。',
+        toolCalls: [],
+      });
+
+    await summarizeFloor(1);
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(chat[1].extra?.bbs_leaf?.text).toBe('平淡交谈。');
+  });
+
+  it('主 API 与 structuredOutputMode=off 批量补摘保持旧版宽容解析(接受字符串 n 与聊天楼号)', async () => {
+    settings.apiSettings.structuredOutputMode = 'off';
+    settings.apiSettings.summaryMaxRetries = 0;
+    const { runStructuredBatchSummary } = await import('./structuredRunner');
+    const floors = await runStructuredBatchSummary(
+      {
+        kind: 'main',
+        label: 'main',
+        send: async () =>
+          JSON.stringify({
+            floors: [
+              { n: '5', summary: '第五楼摘要', timeStart: 1000, timeEnd: 1005 },
+              { n: 7, summary: '第七楼摘要', timeStart: 't1', timeEnd: 't2' },
+            ],
+          }),
+      },
+      [{ role: 'user', content: 'batch' }],
+      2,
+    );
+    expect(floors.map(f => f.summary)).toEqual(['第五楼摘要', '第七楼摘要']);
+    expect(floors[0].timeStart).toBe('1000');
+  });
+
+  it('能力缓存按渠道密钥与协议配置隔离,同中转地址+模型不同 key 不互相污染', async () => {
+    const chA: ApiChannel = { ...secondaryChannel, id: 'ch_a', key: 'sk-key-a' };
+    const chB: ApiChannel = { ...secondaryChannel, id: 'ch_b', key: 'sk-key-b' };
+    const chat = [msg(true), msg(false), msg(true), msg(false)];
+    useChat(chat);
+
+    const getChSpy = vi.spyOn(settings, 'getChannelForTask').mockReturnValueOnce(chA).mockReturnValueOnce(chB);
+    const resSpy = vi
+      .spyOn(client, 'requestCompletionResult')
+      .mockRejectedValueOnce(new ApiError('副 API 请求失败 (400): tools is not supported for this model', 400))
+      .mockResolvedValueOnce({
+        content: JSON.stringify({ summary: '渠道 A 降级成功。', timeStart: 't1', timeEnd: 't2' }),
+        toolCalls: [],
+      })
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_b',
+            type: 'function',
+            function: { name: 'record_summary', arguments: JSON.stringify({ summary: '渠道 B 正常走 tools。', timeStart: 't2', timeEnd: 't3' }) },
+          },
+        ],
+      });
+
+    await summarizeFloor(1);
+    await summarizeFloor(3);
+
+    expect(getChSpy).toHaveBeenCalledTimes(2);
+    expect(resSpy).toHaveBeenCalledTimes(3);
+    expect(resSpy.mock.calls[2][2]?.protocol?.tools?.length).toBeGreaterThan(0);
+    expect(chat[3].extra?.bbs_leaf?.text).toBe('渠道 B 正常走 tools。');
+  });
 });
+
 

@@ -233,5 +233,51 @@ describe('query rewrite:response_format 自动降级与能力缓存', () => {
     expect(res).toEqual({ intent: '降级文本', queries: ['档案室 钥匙'] });
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
+
+  it('JSON 档位不向末尾 user 消息发送矛盾的 INTENT/Q 行输出指令,且兼容 INTENT/Q1..Q5 键名回退', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      Response.json({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                INTENT: '林舟追问钥匙位置',
+                Q1: '档案室 抽屉 钥匙',
+                Q2: '艾琳 钥匙下落',
+              }),
+            },
+          },
+        ],
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await rewriteQuery();
+    expect(res).toEqual({
+      intent: '林舟追问钥匙位置',
+      queries: ['档案室 抽屉 钥匙', '艾琳 钥匙下落'],
+    });
+    const body = JSON.parse(fetchMock.mock.calls[0][1]?.body as string);
+    expect(body.messages.at(-1).content).toContain('【JSON 格式约束】');
+    expect(body.messages.at(-1).content).not.toContain('一行INTENT加恰好5行Q');
+  });
+
+  it('纯 HTTP 501 Not Implemented 与 ST 布尔 error+message 均正确触发降级', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('Not Implemented', { status: 501 }))
+      .mockResolvedValueOnce(Response.json({ error: true, message: 'Bad Request' }))
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [{ message: { content: 'INTENT: 文本兜底\nQ1: 档案室 钥匙' } }],
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await rewriteQuery();
+    expect(res).toEqual({ intent: '文本兜底', queries: ['档案室 钥匙'] });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
 });
+
 

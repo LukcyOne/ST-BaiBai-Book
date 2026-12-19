@@ -691,5 +691,227 @@ describe('schema 与边界校验回归', () => {
     );
     expect(dup.ok).toBe(false);
   });
+
+  it('validateBatchFloors 拒绝部分条目缺 n 防止楼层静默错位,并拒绝空串时间', () => {
+    const partialN = validateBatchFloors(
+      {
+        floors: [
+          { n: 2, summary: '第二楼' },
+          { summary: '第一楼' },
+        ],
+      },
+      2,
+    );
+    expect(partialN.ok).toBe(false);
+
+    const emptyTime = validateBatchFloors(
+      {
+        floors: [{ n: 1, summary: '第一楼', timeStart: '', timeEnd: '' }],
+      },
+      1,
+    );
+    expect(emptyTime.ok).toBe(false);
+  });
+
+  it('validateVarsField 容忍 add/remove 空 valueJson,优先解析非空 valueJson,剥离空白 key 并校验根路径约束', () => {
+    const addEmptyJson = validateSummaryDelta(
+      { summary: 'ok', timeStart: 't1', timeEnd: 't2', vars: [{ op: 'add', path: '信任度', delta: 5, valueJson: '' }] },
+      baseCtx,
+    );
+    expect(addEmptyJson.ok).toBe(true);
+
+    const preferValueJson = validateSummaryDelta(
+      {
+        summary: 'ok',
+        timeStart: 't1',
+        timeEnd: 't2',
+        vars: [
+          { op: 'set', path: '阵营', value: '', valueJson: '{"态度":"合作"}' },
+          { op: 'set', path: '标签', value: {}, valueJson: '["a","b"]' },
+        ],
+      },
+      baseCtx,
+    );
+    expect(preferValueJson.ok).toBe(true);
+    if (preferValueJson.ok) {
+      expect(preferValueJson.value.vars).toEqual([
+        { op: 'set', path: '阵营', value: { 态度: '合作' } },
+        { op: 'set', path: '标签', value: ['a', 'b'] },
+      ]);
+    }
+
+    const blankKey = validateSummaryDelta(
+      { summary: 'ok', timeStart: 't1', timeEnd: 't2', vars: [{ op: 'assign', path: '列表', key: '', value: '新项' }] },
+      baseCtx,
+    );
+    expect(blankKey.ok).toBe(true);
+    if (blankKey.ok) {
+      expect(blankKey.value.vars?.[0].key).toBeUndefined();
+    }
+
+    const floatKey = validateSummaryDelta(
+      { summary: 'ok', timeStart: 't1', timeEnd: 't2', vars: [{ op: 'assign', path: '列表', key: 1.5, value: 'x' }] },
+      baseCtx,
+    );
+    expect(floatKey.ok).toBe(false);
+
+    const rootAdd = validateSummaryDelta(
+      { summary: 'ok', timeStart: 't1', timeEnd: 't2', vars: [{ op: 'add', path: '', delta: 1 }] },
+      baseCtx,
+    );
+    expect(rootAdd.ok).toBe(false);
+  });
+
+  it('record_summary 修复轮传空串保留 prior 字段,同轮双失败调用以较新调用为准', () => {
+    const emptyFix = mergeAndValidateSummaryToolCalls(
+      [toolCall('tc_fix', 'record_summary', { timeStart: '', timeEnd: '2026/1/1 10:10', location: '' })],
+      '',
+      baseCtx,
+      {
+        requireSummary: true,
+        existingRecordSummary: {
+          summary: '到了客栈',
+          timeStart: '2026/1/1 10:00',
+          location: '归雁客栈',
+          locationPath: ['王都', '归雁客栈'],
+        },
+      },
+    );
+    expect(emptyFix.kind).toBe('toolCalls');
+    if (emptyFix.kind === 'toolCalls') {
+      expect(emptyFix.ok).toBe(true);
+      expect(emptyFix.validatedDelta.timeStart).toBe('2026/1/1 10:00');
+      expect(emptyFix.validatedDelta.location).toBe('归雁客栈');
+      expect(emptyFix.validatedDelta.locationPath).toEqual(['王都', '归雁客栈']);
+    }
+
+    const dualFail = mergeAndValidateSummaryToolCalls(
+      [
+        toolCall('tc1', 'record_summary', { summary: '旧稿', location: '旧房' }),
+        toolCall('tc2', 'record_summary', { summary: '新稿', location: '新街', timeStart: 't1' }),
+      ],
+      '',
+      baseCtx,
+    );
+    expect(dualFail.kind).toBe('toolCalls');
+    if (dualFail.kind === 'toolCalls') {
+      expect(dualFail.recordSummaryPartial.summary).toBe('新稿');
+      expect(dualFail.recordSummaryPartial.location).toBe('新街');
+    }
+  });
+
+  it('contentFallback 改 location 时清旧 locationPath,并拦截跨轮 plans 冲突', () => {
+    const out = mergeAndValidateSummaryToolCalls(
+      [],
+      JSON.stringify({
+        summary: '到了新码头',
+        timeStart: 't1',
+        timeEnd: 't2',
+        location: '码头',
+        plans: { resolve: [{ id: 'p1', outcome: 'done', reason: '完成' }] },
+      }),
+      baseCtx,
+      {
+        requireSummary: false,
+        existingRecordSummary: { summary: '旧', location: '客栈', locationPath: ['王都', '客栈'] },
+        existingPlans: { update: [{ id: 'p1', targetTime: '明天' }] },
+      },
+    );
+    expect(out.kind).toBe('contentFallback');
+    if (out.kind === 'contentFallback') {
+      expect(out.result.ok).toBe(false);
+      expect(out.fallbackPartial.location).toBe('码头');
+      expect(out.fallbackPartial.locationPath).toBeUndefined();
+    }
+  });
+
+  it('拦截嵌套未知键、空壳 update、缺 subject/qty 与 clear+situation 冲突', () => {
+    const out = mergeAndValidateSummaryToolCalls(
+      [
+        toolCall('tc_sum', 'record_summary', { summary: 'ok', timeStart: 't1', timeEnd: 't2' }),
+        toolCall('tc_npc', 'update_npcs', { update: [{ name: '艾琳', appearance: '黑长直' }] }),
+        toolCall('tc_item', 'update_items', { update: [{ name: '长剑', quantity: 2 }] }),
+        toolCall('tc_item_add', 'update_items', { add: [{ name: '药水' }] }),
+        toolCall('tc_life', 'update_life_details', { add: [{ text: '喝茶不加糖' }] }),
+        toolCall('tc_focus', 'update_scene_focus', { clear: true, situation: '仍在交谈' }),
+      ],
+      '',
+      baseCtx,
+    );
+    expect(out.kind).toBe('toolCalls');
+    if (out.kind === 'toolCalls') {
+      expect(out.ok).toBe(false);
+      expect(out.validToolCallIds.has('tc_npc')).toBe(false);
+      expect(out.validToolCallIds.has('tc_item')).toBe(false);
+      expect(out.validToolCallIds.has('tc_item_add')).toBe(false);
+      expect(out.validToolCallIds.has('tc_life')).toBe(false);
+      expect(out.validToolCallIds.has('tc_focus')).toBe(false);
+    }
+  });
+
+  it('mergeSummaryDeltas 跨轮去重不误删单次 patch 内的合法重复操作', () => {
+    const merged = mergeSummaryDeltas(
+      { vars: [{ op: 'set', path: 'day', value: 2 }] },
+      { vars: [{ op: 'add', path: 'hp', delta: -5 }, { op: 'add', path: 'hp', delta: -5 }] },
+      { dedupeArrays: true },
+    );
+    expect(merged.vars).toEqual([
+      { op: 'set', path: 'day', value: 2 },
+      { op: 'add', path: 'hp', delta: -5 },
+      { op: 'add', path: 'hp', delta: -5 },
+    ]);
+  });
+
+  it('Gemini 兼容:工具 schema 不含空 properties 的 object,且 reparent.descs 兼容数组与对象', () => {
+    const tools = buildSummaryTools({ hasTimeTags: false, includeKnowledge: true, includeVars: true });
+    const varsTool = tools.find(t => t.function.name === 'update_vars')!;
+    const valueAnyOf = (
+      varsTool.function.parameters.properties as { ops: { items: { properties: { value: { anyOf: Array<{ type?: string }> } } } } }
+    ).ops.items.properties.value.anyOf;
+    expect(valueAnyOf.some(t => t.type === 'object')).toBe(false);
+
+    const scenesTool = tools.find(t => t.function.name === 'update_scenes')!;
+    const descsSchema = (
+      scenesTool.function.parameters.properties as {
+        reparent: { items: { properties: { descs: { type?: string; properties?: Record<string, unknown> } } } };
+      }
+    ).reparent.items.properties.descs;
+    expect(descsSchema.type === 'object' && !descsSchema.properties).toBe(false);
+
+    const fromArr = mergeAndValidateSummaryToolCalls(
+      [
+        toolCall('tc_sum', 'record_summary', { summary: 'ok', timeStart: 't1', timeEnd: 't2' }),
+        toolCall('tc_scene', 'update_scenes', {
+          reparent: [{ node: ['家'], newPath: ['翠湖小区', '家'], descs: [{ name: '翠湖小区', desc: '老式小区' }] }],
+        }),
+      ],
+      '',
+      baseCtx,
+    );
+    expect(fromArr.kind).toBe('toolCalls');
+    if (fromArr.kind === 'toolCalls') {
+      expect(fromArr.ok).toBe(true);
+      expect(fromArr.validatedDelta.scenes?.reparent?.[0].descs).toEqual({ 翠湖小区: '老式小区' });
+    }
+  });
+
+  it('修复轮 requireSummary=false 时模型确认无变化(零工具调用)视为完成,且 parseQueryRewriteJson 兼容 INTENT/Q 键', () => {
+    const zeroCall = mergeAndValidateSummaryToolCalls([], '明白,本楼无其他变更。', baseCtx, {
+      requireSummary: false,
+      existingRecordSummary: { summary: '已有摘要', timeStart: 't1', timeEnd: 't2' },
+    });
+    expect(zeroCall.kind).toBe('toolCalls');
+    if (zeroCall.kind === 'toolCalls') {
+      expect(zeroCall.ok).toBe(true);
+    }
+
+    expect(
+      parseQueryRewriteJson(JSON.stringify({ INTENT: '查找钥匙', Q1: '档案室 钥匙', Q2: '艾琳 抽屉' })),
+    ).toEqual({
+      intent: '查找钥匙',
+      queries: ['档案室 钥匙', '艾琳 抽屉'],
+    });
+  });
 });
+
 
