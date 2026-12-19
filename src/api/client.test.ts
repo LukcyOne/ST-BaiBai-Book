@@ -668,6 +668,170 @@ describe('requestCompletionResult:非标代理与流式边界回归', () => {
     );
     await expect(requestCompletionResult(channel, [{ role: 'user', content: 'hi' }])).rejects.toThrow('Bad Request');
   });
+
+  it('HTTP 200 包装的上游错误保留数字状态码与 OpenRouter metadata.raw,超长消息不截断 param/code', async () => {
+    mockStContext();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          Response.json({ error: { code: 503, message: 'Upstream provider temporarily not available for tool use' } }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({ error: { code: 403, message: 'Forbidden: tools access denied on your plan' } }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({ error: { code: 400, message: 'Unsupported parameter' } }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            error: {
+              code: 400,
+              message: 'Provider returned error',
+              metadata: { raw: JSON.stringify({ error: { message: 'response_format type json_schema is not supported' } }) },
+            },
+          }),
+        ),
+    );
+
+    const capture = async () => {
+      try {
+        await requestCompletionResult(channel, [{ role: 'user', content: 'hi' }]);
+        return null;
+      } catch (e) {
+        return e;
+      }
+    };
+
+    const err503 = await capture();
+    expect(err503).toBeInstanceOf(ApiError);
+    expect((err503 as ApiError).status).toBe(503);
+    expect(isProtocolUnsupportedError(err503, 'tools')).toBe(false);
+
+    const err403 = await capture();
+    expect(err403).toBeInstanceOf(ApiError);
+    expect((err403 as ApiError).status).toBe(403);
+    expect(isProtocolUnsupportedError(err403, 'tools')).toBe(false);
+
+    const err400 = await capture();
+    expect(err400).toBeInstanceOf(ApiError);
+    expect((err400 as ApiError).status).toBe(400);
+    expect(isProtocolUnsupportedError(err400, 'tools')).toBe(true);
+
+    const errOpenRouter = await capture();
+    expect(errOpenRouter).toBeInstanceOf(ApiError);
+    expect((errOpenRouter as ApiError).status).toBe(400);
+    expect(isProtocolUnsupportedError(errOpenRouter, 'jsonSchema')).toBe(true);
+
+    const longMsg = upstreamErrorMessage({
+      message: `Invalid request payload: ${'x'.repeat(320)}`,
+      param: 'tools',
+      code: 'unsupported_parameter',
+    });
+    expect(longMsg).toContain('param=tools');
+    expect(isProtocolUnsupportedError(new ApiError(longMsg, 400), 'tools')).toBe(true);
+  });
+
+  it('识别 vLLM/复数/disabled/for this model 拒收与流式 400/422 模糊错误,不误判无引号模型错误', () => {
+    expect(
+      isProtocolUnsupportedError(
+        new ApiError('副 API 请求失败 (400): "auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set', 400),
+        'tools',
+      ),
+    ).toBe(true);
+    expect(
+      isProtocolUnsupportedError(new ApiError('副 API 请求失败 (400): Tool calls are disabled for this endpoint', 400), 'tools'),
+    ).toBe(true);
+    expect(
+      isProtocolUnsupportedError(new ApiError('副 API 请求失败 (400): Function calls are not enabled', 400), 'tools'),
+    ).toBe(true);
+    expect(
+      isProtocolUnsupportedError(new ApiError('副 API 请求失败 (400): Unsupported parameter for this model', 400), 'tools'),
+    ).toBe(true);
+    expect(
+      isProtocolUnsupportedError(new ApiError('副 API 请求失败 (501): Not implemented for this model', 501), 'jsonSchema'),
+    ).toBe(true);
+
+    expect(
+      isProtocolUnsupportedError(new ApiError('副 API 请求失败 (404): Model my-tools-model is not available', 404), 'tools'),
+    ).toBe(false);
+    expect(
+      isProtocolUnsupportedError(new ApiError('副 API 请求失败 (400): Unknown model: my-tools-model', 400), 'tools'),
+    ).toBe(false);
+    expect(
+      isProtocolUnsupportedError(new ApiError('副 API 请求失败 (400): Invalid model: my-tools-model', 400), 'tools'),
+    ).toBe(false);
+
+    expect(isAmbiguousProxyProtocolError(new ApiError('副 API 请求失败 (400): Bad Request', 400))).toBe(true);
+    expect(isAmbiguousProxyProtocolError(new ApiError('副 API 请求失败 (422): Unprocessable Entity', 422))).toBe(true);
+    expect(isAmbiguousProxyProtocolError(new ApiError('副 API 请求失败 (400): ', 400))).toBe(true);
+    expect(isAmbiguousProxyProtocolError(new ApiError('400 Bad Request'))).toBe(true);
+    expect(isAmbiguousProxyProtocolError(new ApiError('Query 重写 API 错误:Upstream: Bad Request'))).toBe(true);
+    expect(isAmbiguousProxyProtocolError(new ApiError('副 API 请求失败 (400): Invalid API key', 400))).toBe(false);
+  });
+
+  it('流式响应兼容 application/json 误标 SSE、多行 data 事件、Gemini 数组错误包与同工具槽位边界', async () => {
+    mockStContext();
+    const mislabeledSse = `data: ${JSON.stringify({ choices: [{ delta: { content: '{"summary":"sse-ok"}' } }] })}\n\ndata: [DONE]\n\n`;
+    const multilineSse = [
+      'data: {',
+      'data:   "choices": [{ "delta": { "content": "{\\"summary\\":\\"multi\\"}" } }]',
+      'data: }',
+      '',
+      'data: [DONE]',
+      '',
+    ].join('\n');
+    const geminiArrayErr = JSON.stringify([{ error: { code: 400, message: 'Function calling is not enabled for this model' } }]);
+    const sameToolObjectArgsSse = [
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'update_items', arguments: { add: [{ name: '钥匙', qty: 1 }] } } }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'update_items', arguments: { add: [{ name: '地图', qty: 1 }] } } }] } }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('');
+    const untrimmedNameSse = [
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'record_summary ', arguments: '{"sum' } }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'record_summary', arguments: 'mary":"ok"}' } }] } }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(mislabeledSse, { status: 200, headers: { 'content-type': 'application/json' } }))
+        .mockResolvedValueOnce(new Response(multilineSse, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+        .mockResolvedValueOnce(new Response(geminiArrayErr, { status: 200, headers: { 'content-type': 'application/json' } }))
+        .mockResolvedValueOnce(new Response(sameToolObjectArgsSse, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+        .mockResolvedValueOnce(new Response(untrimmedNameSse, { status: 200, headers: { 'content-type': 'text/event-stream' } })),
+    );
+
+    const rMislabeled = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(rMislabeled.content).toBe('{"summary":"sse-ok"}');
+
+    const rMultiline = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(rMultiline.content).toBe('{"summary":"multi"}');
+
+    let geminiErr: unknown;
+    try {
+      await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    } catch (e) {
+      geminiErr = e;
+    }
+    expect(geminiErr).toBeInstanceOf(ApiError);
+    expect((geminiErr as ApiError).status).toBe(400);
+    expect(isProtocolUnsupportedError(geminiErr, 'tools')).toBe(true);
+
+    const rSameTool = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(rSameTool.toolCalls).toHaveLength(2);
+    expect(rSameTool.toolCalls.map(t => JSON.parse(t.function.arguments))).toEqual([
+      { add: [{ name: '钥匙', qty: 1 }] },
+      { add: [{ name: '地图', qty: 1 }] },
+    ]);
+
+    const rUntrimmed = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(rUntrimmed.toolCalls).toHaveLength(1);
+    expect(rUntrimmed.toolCalls[0].function.name).toBe('record_summary');
+    expect(rUntrimmed.toolCalls[0].function.arguments).toBe('{"summary":"ok"}');
+  });
 });
+
 
 

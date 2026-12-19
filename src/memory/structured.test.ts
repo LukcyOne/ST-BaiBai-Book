@@ -912,6 +912,184 @@ describe('schema 与边界校验回归', () => {
       queries: ['档案室 钥匙', '艾琳 抽屉'],
     });
   });
+
+  it('vars 拒绝 set/add 携带 key,trim 路径并拒绝纯点号路径', () => {
+    const rootSetWithKey = validateSummaryDelta(
+      {
+        summary: 'ok',
+        timeStart: 't1',
+        timeEnd: 't2',
+        vars: [{ op: 'set', path: '', key: '魔法议会', value: { 声望: 50 } }],
+      },
+      baseCtx,
+    );
+    expect(rootSetWithKey.ok).toBe(false);
+
+    const addWithKey = validateSummaryDelta(
+      {
+        summary: 'ok',
+        timeStart: 't1',
+        timeEnd: 't2',
+        vars: [{ op: 'add', path: '阵营', key: '王国', delta: 5 }],
+      },
+      baseCtx,
+    );
+    expect(addWithKey.ok).toBe(false);
+
+    const dotPath = validateSummaryDelta(
+      {
+        summary: 'ok',
+        timeStart: 't1',
+        timeEnd: 't2',
+        vars: [{ op: 'add', path: '.', delta: 5 }],
+      },
+      baseCtx,
+    );
+    expect(dotPath.ok).toBe(false);
+
+    const spacesRoot = validateSummaryDelta(
+      {
+        summary: 'ok',
+        timeStart: 't1',
+        timeEnd: 't2',
+        vars: [{ op: 'assign', path: '  ', key: '好感度', value: 10 }],
+      },
+      baseCtx,
+    );
+    expect(spacesRoot.ok).toBe(true);
+    if (spacesRoot.ok) {
+      expect(spacesRoot.value.vars?.[0].path).toBe('');
+    }
+  });
+
+  it('validateSummaryDelta 拒绝顶层未知键,修复轮 contentFallback 不放行裸工具参数 JSON', () => {
+    const unknownTop = validateSummaryDelta(
+      { summary: '拿到钥匙。', timeStart: 't1', timeEnd: 't2', update_items: { add: [{ name: '钥匙', qty: 1 }] }, varOps: [] },
+      baseCtx,
+    );
+    expect(unknownTop.ok).toBe(false);
+    if (!unknownTop.ok) {
+      expect(unknownTop.partial?.summary).toBe('拿到钥匙。');
+    }
+
+    const repairBareArgs = mergeAndValidateSummaryToolCalls(
+      [],
+      JSON.stringify({ resolve: [{ id: 'p1', outcome: 'done', reason: '已拿到钥匙' }] }),
+      baseCtx,
+      {
+        requireSummary: false,
+        existingRecordSummary: { summary: '林舟取到钥匙。', timeStart: 't1', timeEnd: 't2' },
+      },
+    );
+    expect(repairBareArgs.kind).toBe('contentFallback');
+    if (repairBareArgs.kind === 'contentFallback') {
+      expect(repairBareArgs.result.ok).toBe(false);
+    }
+
+    const repairEmptyObj = mergeAndValidateSummaryToolCalls([], '{}', baseCtx, {
+      requireSummary: false,
+      existingRecordSummary: { summary: '林舟取到钥匙。', timeStart: 't1', timeEnd: 't2' },
+    });
+    expect(repairEmptyObj.kind).toBe('contentFallback');
+    if (repairEmptyObj.kind === 'contentFallback') {
+      expect(repairEmptyObj.result.ok).toBe(false);
+    }
+  });
+
+  it('NPC 不可清空字段传空串不构成有效更新;sceneFocus 要求 participants 且 clear:true 容忍空默认值', () => {
+    const emptyNpcUpdate = validateSummaryDelta(
+      {
+        summary: 'ok',
+        timeStart: 't1',
+        timeEnd: 't2',
+        npcs: { update: [{ name: '艾琳', gender: '', age: '', ties: '', personality: '' }] },
+      },
+      baseCtx,
+    );
+    expect(emptyNpcUpdate.ok).toBe(false);
+
+    const missingParticipants = validateSummaryDelta(
+      {
+        summary: 'ok',
+        timeStart: 't1',
+        timeEnd: 't2',
+        sceneFocus: { situation: '在档案室核对卷宗' },
+      },
+      baseCtx,
+    );
+    expect(missingParticipants.ok).toBe(false);
+
+    const clearWithEmptyDefaults = mergeAndValidateSummaryToolCalls(
+      [
+        toolCall('tc_sum', 'record_summary', { summary: 'ok', timeStart: 't1', timeEnd: 't2' }),
+        toolCall('tc_clear', 'update_scene_focus', {
+          clear: true,
+          situation: '',
+          participants: [],
+          tension: '',
+          pendingBeat: '',
+        }),
+      ],
+      '',
+      baseCtx,
+    );
+    expect(clearWithEmptyDefaults.kind).toBe('toolCalls');
+    if (clearWithEmptyDefaults.kind === 'toolCalls') {
+      expect(clearWithEmptyDefaults.ok).toBe(true);
+      expect(clearWithEmptyDefaults.validatedDelta.sceneFocus).toBeNull();
+    }
+  });
+
+  it('工具未知键只报一次,buildToolRepairMessages 超过 12 条错误不丢全局 record_summary 缺失,且拦截同桶重复计划编号', () => {
+    const singleUnknown = mergeAndValidateSummaryToolCalls(
+      [
+        toolCall('tc_sum', 'record_summary', { summary: 'ok', timeStart: 't1', timeEnd: 't2' }),
+        toolCall('tc_npc', 'update_npcs', { bogus: 1, remove: ['路人'] }),
+      ],
+      '',
+      baseCtx,
+    );
+    expect(singleUnknown.kind).toBe('toolCalls');
+    if (singleUnknown.kind === 'toolCalls') {
+      expect(singleUnknown.ok).toBe(false);
+      expect(singleUnknown.issues.filter(i => i.message.includes('bogus'))).toHaveLength(1);
+    }
+
+    const manyBadItems = Array.from({ length: 14 }, (_, i) => ({ name: `坏物${i}`, qty: 0 }));
+    const overCap = mergeAndValidateSummaryToolCalls(
+      [toolCall('tc_items', 'update_items', { add: manyBadItems })],
+      '',
+      baseCtx,
+    );
+    expect(overCap.kind).toBe('toolCalls');
+    if (overCap.kind === 'toolCalls') {
+      const repairMsgs = buildToolRepairMessages(
+        [toolCall('tc_items', 'update_items', { add: manyBadItems })],
+        overCap.validToolCallIds,
+        overCap.issues,
+        true,
+      );
+      const userMsg = repairMsgs.find(m => m.role === 'user');
+      expect(userMsg && 'content' in userMsg ? userMsg.content : '').toContain('record_summary');
+    }
+
+    const dupResolve = validateSummaryDelta(
+      {
+        summary: 'ok',
+        timeStart: 't1',
+        timeEnd: 't2',
+        plans: {
+          resolve: [
+            { id: 'p1', outcome: 'done', reason: '已完成' },
+            { id: 'p1', outcome: 'cancelled', reason: '已取消' },
+          ],
+        },
+      },
+      baseCtx,
+    );
+    expect(dupResolve.ok).toBe(false);
+  });
 });
+
 
 

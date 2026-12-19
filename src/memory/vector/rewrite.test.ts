@@ -278,6 +278,32 @@ describe('query rewrite:response_format 自动降级与能力缓存', () => {
     expect(res).toEqual({ intent: '文本兜底', queries: ['档案室 钥匙'] });
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
+
+  it('HTTP 200 数字 503 错误不污染能力缓存,直接 HTTP 400 Bad Request 触发探测降级', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        Response.json({ error: { code: 503, message: 'Structured output service temporarily not available' } }),
+      )
+      .mockResolvedValueOnce(new Response('Bad Request', { status: 400 }))
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [{ message: { content: JSON.stringify({ intent: '降级到 json_object', queries: ['档案室 钥匙'] }) } }],
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(rewriteQuery()).rejects.toThrow(/503|temporarily not available/i);
+
+    const res = await rewriteQuery();
+    expect(res).toEqual({ intent: '降级到 json_object', queries: ['档案室 钥匙'] });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const extra1 = JSON.parse(JSON.parse(fetchMock.mock.calls[1][1]?.body as string).custom_include_body);
+    const extra2 = JSON.parse(JSON.parse(fetchMock.mock.calls[2][1]?.body as string).custom_include_body);
+    expect(extra1.response_format.type).toBe('json_schema');
+    expect(extra2.response_format).toEqual({ type: 'json_object' });
+  });
 });
+
 
 
