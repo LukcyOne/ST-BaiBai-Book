@@ -72,7 +72,6 @@ const PRESET_MODE_OPTIONS: { value: PresetMode; label: string }[] = [
 ];
 const STRUCTURED_OUTPUT_OPTIONS: { value: StructuredOutputMode; label: string }[] = [
   { value: 'auto', label: '自动（副 API 优先工具 / JSON）' },
-  { value: 'tools', label: '优先工具调用' },
   { value: 'json', label: '仅 JSON 格式约束' },
   { value: 'off', label: '关闭（纯文本提示词）' },
 ];
@@ -1012,7 +1011,7 @@ function exportPublicApiDocument() {
           </template>
         </div>
         <p class="bbs-field-hint">
-          仅对独立副 API 生效：单楼摘要按域拆分工具提交，总结/批量/检索重写用 JSON Schema 约束，校验出错时局部修复；端点不支持会自动降级，不影响主 API。
+          仅对独立副 API 与向量查询重写生效：单楼摘要按域拆分工具提交，总结/批量/检索重写用 JSON Schema 约束，校验出错时局部修复；端点不支持会自动降级，主 API 与 ST 预设不受影响。
         </p>
         <p v-if="anyTaskOnMainApi && apiSettings.apiPresets.mainApi.mode !== 'independent'" class="bbs-field-hint">
           借 ST 预设组装记忆整理请求(需酒馆助手;与柏宝绘共用这项设置)。预设自带的破限、角色卡、人设、世界书照常生效,本插件的破限与世界书排除规则此时不再使用。

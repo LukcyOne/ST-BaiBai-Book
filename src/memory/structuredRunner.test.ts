@@ -326,7 +326,46 @@ describe('structuredRunner 与 engine 集成', () => {
     expect(chat[0].extra?.bbs_leaf?.text).toBe('自定义模板 JSON 摘要。');
   });
 
-  it('structuredOutputMode=off 走纯文本路径并在校验失败时触发定向文本修复', async () => {
+  it('structuredOutputMode=json 走 json_object 并在严格校验失败时触发定向文本修复', async () => {
+    settings.apiSettings.structuredOutputMode = 'json';
+    const chat = [msg(false)];
+    useChat(chat);
+
+    const textSpy = vi.spyOn(client, 'requestCompletion');
+    const resSpy = vi
+      .spyOn(client, 'requestCompletionResult')
+      .mockResolvedValueOnce({
+        content: JSON.stringify({
+          summary: '初次摘要',
+          timeStart: '2026/9/10 10:00',
+          timeEnd: '2026/9/10 10:05',
+          npcs: { update: [{ name: '艾琳', affinityInner: 99 }] },
+        }),
+        toolCalls: [],
+      })
+      .mockResolvedValueOnce({
+        content: JSON.stringify({
+          summary: '修复后摘要',
+          timeStart: '2026/9/10 10:00',
+          timeEnd: '2026/9/10 10:05',
+          npcs: { add: [{ name: '艾琳', affinityInner: 2 }] },
+        }),
+        toolCalls: [],
+      });
+
+    await summarizeFloor(0);
+
+    expect(textSpy).not.toHaveBeenCalled();
+    expect(resSpy).toHaveBeenCalledTimes(2);
+    expect(resSpy.mock.calls[0][2]?.protocol?.responseFormat).toEqual({ type: 'json_object' });
+    const repairMsg = resSpy.mock.calls[1][1].at(-1);
+    expect(repairMsg?.role).toBe('user');
+    expect(repairMsg?.content).toContain('npcs.update[0].affinityInner');
+    expect(chat[0].extra?.bbs_leaf?.text).toBe('修复后摘要');
+    expect(memory.npcs[0]?.affinityInner).toBe(2);
+  });
+
+  it('structuredOutputMode=off 走纯文本路径并在缺失 summary 时触发定向文本修复', async () => {
     settings.apiSettings.structuredOutputMode = 'off';
     const chat = [msg(false)];
     useChat(chat);
@@ -334,19 +373,10 @@ describe('structuredRunner 与 engine 集成', () => {
     const resSpy = vi.spyOn(client, 'requestCompletionResult');
     const textSpy = vi
       .spyOn(client, 'requestCompletion')
+      .mockResolvedValueOnce(JSON.stringify({ npcs: { add: [{ name: '艾琳' }] } }))
       .mockResolvedValueOnce(
         JSON.stringify({
-          summary: '初次摘要',
-          timeStart: '2026/9/10 10:00',
-          timeEnd: '2026/9/10 10:05',
-          npcs: { update: [{ name: '艾琳', affinityInner: 99 }] },
-        }),
-      )
-      .mockResolvedValueOnce(
-        JSON.stringify({
-          summary: '修复后摘要',
-          timeStart: '2026/9/10 10:00',
-          timeEnd: '2026/9/10 10:05',
+          summary: '补全后的纯文本摘要',
           npcs: { add: [{ name: '艾琳', affinityInner: 2 }] },
         }),
       );
@@ -357,8 +387,8 @@ describe('structuredRunner 与 engine 集成', () => {
     expect(textSpy).toHaveBeenCalledTimes(2);
     const repairMsg = textSpy.mock.calls[1][1].at(-1);
     expect(repairMsg?.role).toBe('user');
-    expect(repairMsg?.content).toContain('npcs.update[0].affinityInner');
-    expect(chat[0].extra?.bbs_leaf?.text).toBe('修复后摘要');
+    expect(repairMsg?.content).toContain('summary');
+    expect(chat[0].extra?.bbs_leaf?.text).toBe('补全后的纯文本摘要');
     expect(memory.npcs[0]?.affinityInner).toBe(2);
   });
 
@@ -935,6 +965,34 @@ describe('structuredRunner 与 engine 集成', () => {
     expect(chat[0].extra?.bbs_leaf?.text).toBe('宽容落盘摘要。');
     expect(memory.npcs).toEqual([expect.objectContaining({ name: '艾琳', age: '22', title: '骑士' })]);
     expect(memory.items).toEqual([expect.objectContaining({ name: '长剑', qty: 1 })]);
+  });
+
+  it('batchBackfill 遇到 ST 非流式 200 Bad Request 时探测降级到 json_object 并缓存 jsonSchema', async () => {
+    const batchChat = [msg(true), msg(false), msg(true), msg(false, { mes: '第二段回复。' })];
+    useChat(batchChat);
+
+    const resSpy = vi
+      .spyOn(client, 'requestCompletionResult')
+      .mockRejectedValueOnce(new ApiError('Bad Request'))
+      .mockResolvedValueOnce({
+        content: JSON.stringify({
+          floors: [
+            { n: 2, summary: '批量二楼。', timeStart: '2026/9/10 11:05', timeEnd: '2026/9/10 11:10' },
+            { n: 1, summary: '批量一楼。', timeStart: '2026/9/10 11:00', timeEnd: '2026/9/10 11:05' },
+          ],
+        }),
+        toolCalls: [],
+      });
+
+    const batchRes = await batchBackfill({ floors: [1, 3] });
+    expect(batchRes).toMatchObject({ done: 2, total: 2 });
+    expect(resSpy).toHaveBeenCalledTimes(2);
+    expect(resSpy.mock.calls[0][2]?.protocol?.responseFormat?.type).toBe('json_schema');
+    expect(resSpy.mock.calls[1][2]?.protocol?.responseFormat).toEqual({ type: 'json_object' });
+    expect(batchChat[1].extra?.bbs_leaf?.text).toBe('批量一楼。');
+    expect(batchChat[3].extra?.bbs_leaf?.text).toBe('批量二楼。');
+    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'jsonSchema')).toBe(true);
+    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'jsonObject')).toBe(false);
   });
 });
 

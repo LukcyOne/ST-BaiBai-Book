@@ -166,12 +166,12 @@ describe('mergeAndValidateSummaryToolCalls:并行域工具归并', () => {
     ];
 
     const out = mergeAndValidateSummaryToolCalls(calls, '<thinking>核对完成</thinking>', baseCtx);
-    expect(out.usedContentFallback).toBe(false);
+    expect(out.kind).toBe('toolCalls');
+    if (out.kind !== 'toolCalls') return;
     expect(out.validToolCallIds.size).toBe(11);
-    expect(out.result.ok).toBe(true);
-    if (!out.result.ok) return;
+    expect(out.ok).toBe(true);
 
-    expect(out.result.value).toEqual({
+    expect(out.validatedDelta).toEqual({
       summary: '林舟在档案室从艾琳手里接过黄铜钥匙。',
       timeStart: '2026/9/10 09:00',
       timeEnd: '2026/9/10 09:15',
@@ -232,14 +232,18 @@ describe('mergeAndValidateSummaryToolCalls:并行域工具归并', () => {
       '',
       baseCtx,
     );
-    expect(out.result.ok).toBe(true);
-    if (out.result.ok) expect(out.result.value.sceneFocus).toBeNull();
+    expect(out.kind).toBe('toolCalls');
+    if (out.kind === 'toolCalls') {
+      expect(out.ok).toBe(true);
+      expect(out.validatedDelta.sceneFocus).toBeNull();
+    }
   });
 
   it('模型未调工具但正文含合法 JSON 时自动回退解析', () => {
     const raw = '<thinking>ok</thinking>{"summary":"正文兜底摘要","timeStart":"t1","timeEnd":"t2"}';
     const out = mergeAndValidateSummaryToolCalls([], raw, baseCtx);
-    expect(out.usedContentFallback).toBe(true);
+    expect(out.kind).toBe('contentFallback');
+    if (out.kind !== 'contentFallback') return;
     expect(out.result.ok).toBe(true);
     if (out.result.ok) expect(out.result.value.summary).toBe('正文兜底摘要');
   });
@@ -251,7 +255,9 @@ describe('mergeAndValidateSummaryToolCalls:并行域工具归并', () => {
       baseCtx,
       { requireSummary: false },
     );
-    expect(out.result.ok).toBe(true);
+    expect(out.kind).toBe('toolCalls');
+    if (out.kind !== 'toolCalls') return;
+    expect(out.ok).toBe(true);
     expect(out.validToolCallIds.has('tc_fix')).toBe(true);
     const merged = mergeSummaryDeltas(
       { summary: '已有摘要', timeStart: 't1', timeEnd: 't2', items: { add: [{ name: '钥匙', qty: 1 }] } },
@@ -262,35 +268,44 @@ describe('mergeAndValidateSummaryToolCalls:并行域工具归并', () => {
     expect(merged.plans?.resolve).toEqual([{ id: 'p1', outcome: 'done' }]);
   });
 
-  it('record_summary 缺少时间时把 summary 留在 fallbackPartial,修复轮仅补时间可复用 existingSummary', () => {
+  it('record_summary 缺少时间时把已校验字段留在 recordSummaryPartial,修复轮仅补时间可复用', () => {
     const turn1 = mergeAndValidateSummaryToolCalls(
       [
-        toolCall('tc_sum', 'record_summary', { summary: '林舟拿到黄铜钥匙。' }),
+        toolCall('tc_sum', 'record_summary', { summary: '林舟拿到黄铜钥匙。', location: '档案室', locationPath: ['王都', '档案室'] }),
         toolCall('tc_item', 'update_items', { add: [{ name: '黄铜钥匙', qty: 1 }] }),
       ],
       '',
       baseCtx,
     );
-    expect(turn1.result.ok).toBe(false);
+    expect(turn1.kind).toBe('toolCalls');
+    if (turn1.kind !== 'toolCalls') return;
+    expect(turn1.ok).toBe(false);
     expect(turn1.validToolCallIds.has('tc_sum')).toBe(false);
     expect(turn1.validToolCallIds.has('tc_item')).toBe(true);
     expect(turn1.validatedDelta).toEqual({ items: { add: [{ name: '黄铜钥匙', qty: 1 }] } });
-    expect(turn1.fallbackPartial).toEqual({ summary: '林舟拿到黄铜钥匙。' });
+    expect(turn1.recordSummaryPartial).toEqual({
+      summary: '林舟拿到黄铜钥匙。',
+      location: '档案室',
+      locationPath: ['王都', '档案室'],
+    });
 
     const turn2 = mergeAndValidateSummaryToolCalls(
       [toolCall('tc_time_fix', 'record_summary', { timeStart: '2026/9/10 10:00', timeEnd: '2026/9/10 10:05' })],
       '',
       baseCtx,
-      { requireSummary: true, existingSummary: turn1.fallbackPartial.summary },
+      { requireSummary: true, existingRecordSummary: turn1.recordSummaryPartial },
     );
-    expect(turn2.result.ok).toBe(true);
+    expect(turn2.kind).toBe('toolCalls');
+    if (turn2.kind !== 'toolCalls') return;
+    expect(turn2.ok).toBe(true);
     expect(turn2.validToolCallIds.has('tc_time_fix')).toBe(true);
     expect(turn2.validatedDelta).toEqual({
       summary: '林舟拿到黄铜钥匙。',
+      location: '档案室',
+      locationPath: ['王都', '档案室'],
       timeStart: '2026/9/10 10:00',
       timeEnd: '2026/9/10 10:05',
     });
-    expect(turn2.fallbackPartial).toEqual({});
   });
 });
 
@@ -335,15 +350,16 @@ describe('边界校验器:拦截非法字段并精确定位', () => {
       toolCall('tc_bad_json', 'update_npcs', '{broken'),
     ];
     const out = mergeAndValidateSummaryToolCalls(calls, '', baseCtx);
-    expect(out.result.ok).toBe(false);
-    if (out.result.ok) return;
+    expect(out.kind).toBe('toolCalls');
+    if (out.kind !== 'toolCalls') return;
+    expect(out.ok).toBe(false);
 
     expect(out.validToolCallIds.has('tc_ok')).toBe(true);
     expect(out.validToolCallIds.has('tc_bad_plan')).toBe(false);
     expect(out.validToolCallIds.has('tc_bad_json')).toBe(false);
-    expect(out.result.issues.some(i => i.path === 'record_summary')).toBe(true);
+    expect(out.issues.some(i => i.path === 'record_summary')).toBe(true);
 
-    const repairMsgs = buildToolRepairMessages(calls, out.validToolCallIds, out.result.issues);
+    const repairMsgs = buildToolRepairMessages(calls, out.validToolCallIds, out.issues);
     expect(repairMsgs).toHaveLength(4);
     expect(repairMsgs[0]).toEqual({
       role: 'tool',
@@ -372,22 +388,22 @@ describe('边界校验器:拦截非法字段并精确定位', () => {
       toolCall('tc_res', 'update_plans', { resolve: [{ id: 'p1', outcome: 'done' }] }),
     ];
     const sameTurn = mergeAndValidateSummaryToolCalls(sameTurnCalls, '', baseCtx);
-    expect(sameTurn.result.ok).toBe(false);
+    expect(sameTurn.kind).toBe('toolCalls');
+    if (sameTurn.kind !== 'toolCalls') return;
+    expect(sameTurn.ok).toBe(false);
     expect(sameTurn.validToolCallIds.has('tc_sum')).toBe(true);
     expect(sameTurn.validToolCallIds.has('tc_upd')).toBe(true);
     expect(sameTurn.validToolCallIds.has('tc_res')).toBe(false);
     expect(sameTurn.validatedDelta.plans).toEqual({ update: [{ id: 'p1', targetTime: '明天' }] });
-    if (!sameTurn.result.ok) {
-      expect(sameTurn.result.issues).toEqual([
-        expect.objectContaining({ toolCallId: 'tc_res', toolName: 'update_plans' }),
-      ]);
-      const repairMsgs = buildToolRepairMessages(sameTurnCalls, sameTurn.validToolCallIds, sameTurn.result.issues);
-      expect(repairMsgs[1]).toMatchObject({ role: 'tool', tool_call_id: 'tc_upd', content: '{"ok":true}' });
-      expect(repairMsgs[2]).toMatchObject({ role: 'tool', tool_call_id: 'tc_res' });
-      if (repairMsgs[2].role === 'tool') {
-        expect(JSON.parse(repairMsgs[2].content)).toMatchObject({ ok: false });
-        expect(repairMsgs[2].content).toContain('p1');
-      }
+    expect(sameTurn.issues).toEqual([
+      expect.objectContaining({ toolCallId: 'tc_res', toolName: 'update_plans' }),
+    ]);
+    const repairMsgs = buildToolRepairMessages(sameTurnCalls, sameTurn.validToolCallIds, sameTurn.issues);
+    expect(repairMsgs[1]).toMatchObject({ role: 'tool', tool_call_id: 'tc_upd', content: '{"ok":true}' });
+    expect(repairMsgs[2]).toMatchObject({ role: 'tool', tool_call_id: 'tc_res' });
+    if (repairMsgs[2].role === 'tool') {
+      expect(JSON.parse(repairMsgs[2].content)).toMatchObject({ ok: false });
+      expect(repairMsgs[2].content).toContain('p1');
     }
 
     const reverseCalls: ToolCall[] = [
@@ -396,15 +412,15 @@ describe('边界校验器:拦截非法字段并精确定位', () => {
       toolCall('tc_upd', 'update_plans', { update: [{ id: 'p1', targetTime: '明天' }] }),
     ];
     const reversed = mergeAndValidateSummaryToolCalls(reverseCalls, '', baseCtx);
-    expect(reversed.result.ok).toBe(false);
+    expect(reversed.kind).toBe('toolCalls');
+    if (reversed.kind !== 'toolCalls') return;
+    expect(reversed.ok).toBe(false);
     expect(reversed.validToolCallIds.has('tc_res')).toBe(true);
     expect(reversed.validToolCallIds.has('tc_upd')).toBe(false);
     expect(reversed.validatedDelta.plans).toEqual({ resolve: [{ id: 'p1', outcome: 'done' }] });
-    if (!reversed.result.ok) {
-      expect(reversed.result.issues).toEqual([
-        expect.objectContaining({ toolCallId: 'tc_upd', toolName: 'update_plans' }),
-      ]);
-    }
+    expect(reversed.issues).toEqual([
+      expect.objectContaining({ toolCallId: 'tc_upd', toolName: 'update_plans' }),
+    ]);
 
     const crossTurnCalls: ToolCall[] = [
       toolCall('tc_res_cross', 'update_plans', { resolve: [{ id: 'p1', outcome: 'done' }] }),
@@ -413,19 +429,19 @@ describe('边界校验器:拦截非法字段并精确定位', () => {
       requireSummary: false,
       existingPlans: { update: [{ id: 'p1', targetTime: '明天' }] },
     });
-    expect(crossTurn.result.ok).toBe(false);
+    expect(crossTurn.kind).toBe('toolCalls');
+    if (crossTurn.kind !== 'toolCalls') return;
+    expect(crossTurn.ok).toBe(false);
     expect(crossTurn.validToolCallIds.has('tc_res_cross')).toBe(false);
     expect(crossTurn.validatedDelta.plans).toBeUndefined();
-    if (!crossTurn.result.ok) {
-      expect(crossTurn.result.issues).toEqual([
-        expect.objectContaining({ toolCallId: 'tc_res_cross', toolName: 'update_plans' }),
-      ]);
-      const repairMsgs = buildToolRepairMessages(crossTurnCalls, crossTurn.validToolCallIds, crossTurn.result.issues);
-      expect(repairMsgs[0]).toMatchObject({ role: 'tool', tool_call_id: 'tc_res_cross' });
-      if (repairMsgs[0].role === 'tool') {
-        expect(JSON.parse(repairMsgs[0].content)).toMatchObject({ ok: false });
-        expect(repairMsgs[0].content).toContain('p1');
-      }
+    expect(crossTurn.issues).toEqual([
+      expect.objectContaining({ toolCallId: 'tc_res_cross', toolName: 'update_plans' }),
+    ]);
+    const crossRepairMsgs = buildToolRepairMessages(crossTurnCalls, crossTurn.validToolCallIds, crossTurn.issues);
+    expect(crossRepairMsgs[0]).toMatchObject({ role: 'tool', tool_call_id: 'tc_res_cross' });
+    if (crossRepairMsgs[0].role === 'tool') {
+      expect(JSON.parse(crossRepairMsgs[0].content)).toMatchObject({ ok: false });
+      expect(crossRepairMsgs[0].content).toContain('p1');
     }
   });
 
@@ -547,7 +563,9 @@ describe('schema 与边界校验回归', () => {
       '',
       baseCtx,
     );
-    expect(out.result.ok).toBe(false);
+    expect(out.kind).toBe('toolCalls');
+    if (out.kind !== 'toolCalls') return;
+    expect(out.ok).toBe(false);
     expect(out.validToolCallIds.has('tc_sum')).toBe(true);
     expect(out.validToolCallIds.has('tc_vars_bad')).toBe(false);
     expect(out.validToolCallIds.has('tc_items_wrap')).toBe(false);
@@ -561,11 +579,11 @@ describe('schema 与边界校验回归', () => {
       timeEnd: 't2',
     });
     const out = mergeAndValidateSummaryToolCalls([toolCall('tc_sum', 'record_summary', args)], '', baseCtx);
-    expect(out.result.ok).toBe(true);
-    if (out.result.ok) {
-      expect(out.result.value.summary).toContain('```txt');
-      expect(out.result.value.summary).toContain('</thinking>');
-    }
+    expect(out.kind).toBe('toolCalls');
+    if (out.kind !== 'toolCalls') return;
+    expect(out.ok).toBe(true);
+    expect(out.validatedDelta.summary).toContain('```txt');
+    expect(out.validatedDelta.summary).toContain('</thinking>');
   });
 
   it('可选子字段与桶为 null 时视为省略,数字 age 规整为字符串,不误杀整条 NPC/物品', () => {

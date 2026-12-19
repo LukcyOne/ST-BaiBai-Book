@@ -73,13 +73,25 @@ export interface ValidatedBatchResult {
   floors: BatchFloorEntry[];
 }
 
-export interface ToolMergeValidationOutput {
-  result: ValidationResult<ValidatedSummaryDelta>;
-  validToolCallIds: Set<string>;
-  usedContentFallback: boolean;
-  validatedDelta: Partial<SummaryDelta>;
-  fallbackPartial: Partial<SummaryDelta>;
-}
+export type RecordSummaryFields = Pick<
+  SummaryDelta,
+  'summary' | 'timeStart' | 'timeEnd' | 'location' | 'locationPath'
+>;
+
+export type ToolMergeValidationOutput =
+  | {
+      kind: 'contentFallback';
+      result: ValidationResult<ValidatedSummaryDelta>;
+      fallbackPartial: Partial<SummaryDelta>;
+    }
+  | {
+      kind: 'toolCalls';
+      ok: boolean;
+      issues: ValidationIssue[];
+      validToolCallIds: Set<string>;
+      validatedDelta: Partial<SummaryDelta>;
+      recordSummaryPartial: Partial<RecordSummaryFields>;
+    };
 
 export const JSON_OBJECT_RESPONSE_FORMAT: ResponseFormat = { type: 'json_object' };
 
@@ -117,8 +129,8 @@ export const BATCH_SUMMARY_RESPONSE_FORMAT: ResponseFormat = {
             properties: {
               n: { type: 'integer', description: '楼层序号(从 1 开始)' },
               summary: { type: 'string', description: '该楼层叙事摘要正文' },
-              timeStart: { type: 'string', description: '该楼起始故事内时间(正文已有时间标签时可留空字符串)' },
-              timeEnd: { type: 'string', description: '该楼结束故事内时间(正文已有时间标签时可留空字符串)' },
+              timeStart: { type: 'string', description: '该楼起始故事内时间(必填,不可留空)' },
+              timeEnd: { type: 'string', description: '该楼结束故事内时间(必填,不可留空)' },
             },
             required: ['n', 'summary', 'timeStart', 'timeEnd'],
             additionalProperties: false,
@@ -143,7 +155,7 @@ export const QUERY_REWRITE_RESPONSE_FORMAT: ResponseFormat = {
         queries: {
           type: 'array',
           items: { type: 'string' },
-          description: '覆盖不同维度的多条简短检索查询句',
+          description: '固定生成 5 条覆盖不同维度的简短检索查询句',
         },
       },
       required: ['intent', 'queries'],
@@ -169,13 +181,18 @@ export const JSON_MODE_DIRECTIVE =
   '【JSON 格式约束(覆盖上文输出格式要求)】直接输出唯一合法的 JSON 对象,不要在 JSON 外输出 <thinking> 标签、解释文字或 Markdown 代码块围栏;如需简要核对记录,请写入 JSON 的 "thinking" 字符串字段。其余业务字段名与规则与上文完全一致。';
 
 export const QUERY_REWRITE_JSON_DIRECTIVE =
-  '【JSON 格式约束】不要输出 INTENT:/Q: 纯文本行,直接输出唯一合法的 JSON 对象 {"intent":"...","queries":["..."]}(不要代码块围栏或额外说明),保持原有的 2–4 句意图描述以及多维度检索句覆盖与长度要求。';
+  '【JSON 格式约束】不要输出 INTENT:/Q: 纯文本行,直接输出唯一合法的 JSON 对象 {"intent":"...","queries":["..."]}(不要代码块围栏或额外说明),保持原有的 2–4 句意图描述以及固定生成 5 条覆盖不同维度的简短检索查询句。';
 
 /* ============ 单楼摘要按域拆分工具注册表(不设 strict:true,避免 OpenAI strict 拒收可选稀疏字段) ============ */
 
-const NPC_AFFINITY_SCHEMA = {
+const NPC_AFFINITY_INNER_SCHEMA = {
   anyOf: [{ type: 'integer', enum: [-2, -1, 0, 1, 2] }, { type: 'null' }],
-  description: '五档定性估计(-2 到 2);null 表示明确恢复未知;无变化省略',
+  description: '对主角的内心真实好恶/亲近倾向五档估计(-2 到 2);null 表示明确恢复未知;无变化省略',
+};
+
+const NPC_AFFINITY_OUTER_SCHEMA = {
+  anyOf: [{ type: 'integer', enum: [-2, -1, 0, 1, 2] }, { type: 'null' }],
+  description: '对主角相对稳定的外在表现态度五档估计(-2 到 2);null 表示明确恢复未知;无变化省略',
 };
 
 const NPC_ENTRY_SCHEMA = {
@@ -194,8 +211,8 @@ const NPC_ENTRY_SCHEMA = {
     important: { type: 'boolean', description: '是否剧情主要角色' },
     follow: { type: 'boolean', description: '是否随主角同行(默认定点 false)' },
     location: { type: 'string', description: '定点所在地(空字符串表示离场且去向不明)' },
-    affinityInner: NPC_AFFINITY_SCHEMA,
-    affinityOuter: NPC_AFFINITY_SCHEMA,
+    affinityInner: NPC_AFFINITY_INNER_SCHEMA,
+    affinityOuter: NPC_AFFINITY_OUTER_SCHEMA,
     affinityNote: { type: 'string', description: '一句好感依据/表现说明(空字符串清空)' },
   },
   required: ['name'],
@@ -426,9 +443,9 @@ export function buildSummaryTools(opts: SummaryToolOptions): ToolDefinition[] {
                 properties: {
                   id: { type: 'string', description: '短序号如 p1/p2' },
                   outcome: { type: 'string', enum: ['done', 'cancelled', 'failed'] },
-                  reason: { type: 'string', description: '一句话了结原因' },
+                  reason: { type: 'string', description: '一句话了结原因(必填)' },
                 },
-                required: ['id', 'outcome'],
+                required: ['id', 'outcome', 'reason'],
                 additionalProperties: false,
               },
             },
@@ -450,13 +467,13 @@ export function buildSummaryTools(opts: SummaryToolOptions): ToolDefinition[] {
               items: {
                 type: 'object',
                 properties: {
-                  subject: { type: 'string', description: 'user 表示主角,其他填角色名' },
+                  subject: { type: 'string', description: 'user 表示主角,其他填主要角色名(必填)' },
                   text: { type: 'string' },
                   topics: { type: 'array', items: { type: 'string' } },
                   anchors: { type: 'array', items: { type: 'string' } },
-                  until: { type: 'string' },
+                  until: { type: 'string', description: '故事内到期时间(长期偏好可省略)' },
                 },
-                required: ['text'],
+                required: ['subject', 'text'],
                 additionalProperties: false,
               },
             },
@@ -470,7 +487,7 @@ export function buildSummaryTools(opts: SummaryToolOptions): ToolDefinition[] {
                   text: { type: 'string' },
                   topics: { type: 'array', items: { type: 'string' } },
                   anchors: { type: 'array', items: { type: 'string' } },
-                  until: { type: 'string' },
+                  until: { type: 'string', description: '故事内到期时间(空字符串表示清除旧时效)' },
                 },
                 required: ['id'],
                 additionalProperties: false,
@@ -542,9 +559,21 @@ export function buildSummaryTools(opts: SummaryToolOptions): ToolDefinition[] {
                 properties: {
                   op: { type: 'string', enum: ['set', 'assign', 'remove', 'add'] },
                   path: { type: 'string', description: '点/括号路径,空字符串表示根对象' },
-                  key: { description: 'assign/remove 用的对象键(字符串)或数组下标(数字)' },
-                  value: { description: 'set/assign 写入的任意 JSON 值' },
-                  valueJson: { type: 'string', description: '若不便直接传嵌套对象,可用合法 JSON 字符串提供 value' },
+                  key: {
+                    anyOf: [{ type: 'string' }, { type: 'integer' }],
+                    description: 'assign/remove 用的对象键(字符串)或数组下标(整数)',
+                  },
+                  value: {
+                    anyOf: [
+                      { type: 'string' },
+                      { type: 'number' },
+                      { type: 'boolean' },
+                      { type: 'object' },
+                      { type: 'null' },
+                    ],
+                    description: 'set/assign 写入的 JSON 值(数组或复杂嵌套对象请用 valueJson)',
+                  },
+                  valueJson: { type: 'string', description: '若不便直接传嵌套对象或数组,可用合法 JSON 字符串提供 value' },
                   delta: { type: 'number', description: 'add 命令的数值增量(负数表示减)' },
                 },
                 required: ['op', 'path'],
@@ -562,8 +591,36 @@ export function buildSummaryTools(opts: SummaryToolOptions): ToolDefinition[] {
   return tools;
 }
 
+const TOOL_ALLOWED_KEYS: Record<SummaryToolName, ReadonlySet<string>> = {
+  record_summary: new Set(['summary', 'timeStart', 'timeEnd', 'location', 'locationPath']),
+  update_scene_focus: new Set(['clear', 'situation', 'participants', 'tension', 'pendingBeat']),
+  update_protagonist: new Set(['gender', 'age', 'identity', 'appearance', 'outfit', 'condition']),
+  update_items: new Set(['add', 'update', 'remove']),
+  update_scenes: new Set(['add', 'update', 'reparent']),
+  update_npcs: new Set(['add', 'update', 'remove']),
+  update_plans: new Set(['add', 'update', 'resolve']),
+  update_life_details: new Set(['add', 'update', 'archive', 'remove']),
+  update_knowledge: new Set(['add', 'update', 'remove']),
+  update_vars: new Set(['ops']),
+};
+
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+/** 先直接 JSON.parse,避免合法 JSON 字符串值内的 ``` 或 </thinking> 被 extractJsonObject 误裁剪。 */
+export function parseJsonObjectRaw(raw: string): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const direct: unknown = JSON.parse(trimmed);
+    if (isPlainObject(direct)) return direct;
+  } catch {
+    /* 非纯 JSON 时回退容错提取 */
+  }
+  const extracted = extractJsonObject<unknown>(raw);
+  return isPlainObject(extracted) ? extracted : null;
 }
 
 function nonEmptyString(v: unknown): string | null {
@@ -577,7 +634,6 @@ function isStringArray(v: unknown): v is string[] {
 function parsePlanRefKey(raw: unknown, openPlanCount: number): string | null {
   const s = nonEmptyString(raw);
   if (!s) return null;
-  if (s.startsWith('plan:') && s.length > 5) return s;
   const m = s.match(/^p?(\d+)$/i);
   if (!m) return null;
   const n = Number(m[1]);
@@ -588,7 +644,6 @@ function parsePlanRefKey(raw: unknown, openPlanCount: number): string | null {
 function isValidDetailRef(raw: unknown, lifeDetailCount: number): boolean {
   const s = nonEmptyString(raw);
   if (!s) return false;
-  if (s.startsWith('detail:') && s.length > 7) return true;
   const m = s.match(/^d(\d+)$/i);
   if (!m) return false;
   const n = Number(m[1]);
@@ -598,7 +653,6 @@ function isValidDetailRef(raw: unknown, lifeDetailCount: number): boolean {
 function isValidKnowledgeRef(raw: unknown, knowledgeCount: number): boolean {
   const s = nonEmptyString(raw);
   if (!s) return false;
-  if (s.startsWith('know:') && s.length > 5) return true;
   const m = s.match(/^k(\d+)$/i);
   if (!m) return false;
   const n = Number(m[1]);
@@ -618,19 +672,19 @@ function validateSceneFocusField(raw: unknown, issues: ValidationIssue[]): Scene
     return undefined;
   }
   let participants: string[] = [];
-  if (raw.participants !== undefined) {
+  if (raw.participants !== undefined && raw.participants !== null) {
     if (!isStringArray(raw.participants)) {
       issues.push({ path: 'sceneFocus.participants', message: '必须是字符串数组' });
-    } else {
-      participants = raw.participants.map(s => s.trim()).filter(Boolean);
+      return undefined;
     }
+    participants = raw.participants.map(s => s.trim()).filter(Boolean);
   }
   const out: SceneFocus = { situation, participants };
-  if (raw.tension !== undefined) {
+  if (raw.tension !== undefined && raw.tension !== null) {
     if (typeof raw.tension !== 'string') issues.push({ path: 'sceneFocus.tension', message: '必须是字符串' });
     else if (raw.tension.trim()) out.tension = raw.tension.trim();
   }
-  if (raw.pendingBeat !== undefined) {
+  if (raw.pendingBeat !== undefined && raw.pendingBeat !== null) {
     if (typeof raw.pendingBeat !== 'string') issues.push({ path: 'sceneFocus.pendingBeat', message: '必须是字符串' });
     else if (raw.pendingBeat.trim()) out.pendingBeat = raw.pendingBeat.trim();
   }
@@ -646,14 +700,72 @@ function validateProtagonistField(raw: unknown, issues: ValidationIssue[]): Prot
   const out: ProtagonistDelta = {};
   const keys = ['gender', 'age', 'identity', 'appearance', 'outfit', 'condition'] as const;
   for (const key of keys) {
-    if (raw[key] === undefined) continue;
-    if (typeof raw[key] !== 'string') {
+    const val = raw[key];
+    if (val === undefined || val === null) continue;
+    if (key === 'age' && typeof val === 'number' && Number.isFinite(val)) {
+      out.age = String(val);
+      continue;
+    }
+    if (typeof val !== 'string') {
       issues.push({ path: `protagonist.${key}`, message: '必须是字符串(空串表示清空)' });
       continue;
     }
-    out[key] = raw[key].trim();
+    out[key] = val.trim();
   }
   return Object.keys(out).length ? out : undefined;
+}
+
+function validateItemEntry(
+  entry: unknown,
+  mode: 'add' | 'update',
+  prefix: string,
+  issues: ValidationIssue[],
+): ItemDelta | null {
+  if (!isPlainObject(entry)) {
+    issues.push({ path: prefix, message: '必须是对象' });
+    return null;
+  }
+  const name = nonEmptyString(entry.name);
+  if (!name) {
+    issues.push({ path: `${prefix}.name`, message: '必须是非空字符串' });
+    return null;
+  }
+  const item: ItemDelta = { name };
+  let qtyFailed = false;
+  if (entry.qty !== undefined && entry.qty !== null) {
+    if (typeof entry.qty !== 'number' || !Number.isFinite(entry.qty) || (mode === 'add' ? entry.qty <= 0 : entry.qty < 0)) {
+      issues.push({
+        path: `${prefix}.qty`,
+        message: mode === 'add' ? '必须是大于 0 的有限数字' : '必须是非负有限数字',
+      });
+      qtyFailed = true;
+    } else {
+      item.qty = entry.qty;
+    }
+  }
+  if (entry.desc !== undefined && entry.desc !== null) {
+    if (typeof entry.desc !== 'string') {
+      issues.push({ path: `${prefix}.desc`, message: '必须是字符串' });
+    } else if (entry.desc.trim()) {
+      item.desc = entry.desc.trim();
+    }
+  }
+  if (entry.carried !== undefined && entry.carried !== null) {
+    if (typeof entry.carried !== 'boolean') {
+      issues.push({ path: `${prefix}.carried`, message: '必须是布尔值' });
+    } else {
+      item.carried = entry.carried;
+    }
+  }
+  if (entry.location !== undefined && entry.location !== null) {
+    if (typeof entry.location !== 'string') {
+      issues.push({ path: `${prefix}.location`, message: '必须是字符串' });
+    } else if (entry.location.trim()) {
+      item.location = entry.location.trim();
+    }
+  }
+  if (mode === 'add' && qtyFailed) return null;
+  return item;
 }
 
 function validateItemsField(raw: unknown, issues: ValidationIssue[]): SummaryDelta['items'] | undefined {
@@ -664,119 +776,22 @@ function validateItemsField(raw: unknown, issues: ValidationIssue[]): SummaryDel
   }
   const out: NonNullable<SummaryDelta['items']> = {};
 
-  if (raw.add !== undefined) {
-    if (!Array.isArray(raw.add)) {
-      issues.push({ path: 'items.add', message: '必须是数组' });
-    } else {
-      const valid: ItemDelta[] = [];
-      raw.add.forEach((entry, idx) => {
-        const prefix = `items.add[${idx}]`;
-        if (!isPlainObject(entry)) {
-          issues.push({ path: prefix, message: '必须是对象' });
-          return;
-        }
-        const name = nonEmptyString(entry.name);
-        if (!name) {
-          issues.push({ path: `${prefix}.name`, message: '必须是非空字符串' });
-          return;
-        }
-        let ok = true;
-        const item: ItemDelta = { name };
-        if (entry.qty !== undefined) {
-          if (typeof entry.qty !== 'number' || !Number.isFinite(entry.qty) || entry.qty <= 0) {
-            issues.push({ path: `${prefix}.qty`, message: '必须是大于 0 的有限数字' });
-            ok = false;
-          } else {
-            item.qty = entry.qty;
-          }
-        }
-        if (entry.desc !== undefined) {
-          if (typeof entry.desc !== 'string') {
-            issues.push({ path: `${prefix}.desc`, message: '必须是字符串' });
-            ok = false;
-          } else if (entry.desc.trim()) {
-            item.desc = entry.desc.trim();
-          }
-        }
-        if (entry.carried !== undefined) {
-          if (typeof entry.carried !== 'boolean') {
-            issues.push({ path: `${prefix}.carried`, message: '必须是布尔值' });
-            ok = false;
-          } else {
-            item.carried = entry.carried;
-          }
-        }
-        if (entry.location !== undefined) {
-          if (typeof entry.location !== 'string') {
-            issues.push({ path: `${prefix}.location`, message: '必须是字符串' });
-            ok = false;
-          } else if (entry.location.trim()) {
-            item.location = entry.location.trim();
-          }
-        }
-        if (ok) valid.push(item);
-      });
-      if (valid.length) out.add = valid;
+  for (const bucket of ['add', 'update'] as const) {
+    const list = raw[bucket];
+    if (list === undefined || list === null) continue;
+    if (!Array.isArray(list)) {
+      issues.push({ path: `items.${bucket}`, message: '必须是数组' });
+      continue;
     }
+    const valid: ItemDelta[] = [];
+    list.forEach((entry, idx) => {
+      const cleaned = validateItemEntry(entry, bucket, `items.${bucket}[${idx}]`, issues);
+      if (cleaned) valid.push(cleaned);
+    });
+    if (valid.length) out[bucket] = valid;
   }
 
-  if (raw.update !== undefined) {
-    if (!Array.isArray(raw.update)) {
-      issues.push({ path: 'items.update', message: '必须是数组' });
-    } else {
-      const valid: ItemDelta[] = [];
-      raw.update.forEach((entry, idx) => {
-        const prefix = `items.update[${idx}]`;
-        if (!isPlainObject(entry)) {
-          issues.push({ path: prefix, message: '必须是对象' });
-          return;
-        }
-        const name = nonEmptyString(entry.name);
-        if (!name) {
-          issues.push({ path: `${prefix}.name`, message: '必须是非空字符串' });
-          return;
-        }
-        let ok = true;
-        const item: ItemDelta = { name };
-        if (entry.qty !== undefined) {
-          if (typeof entry.qty !== 'number' || !Number.isFinite(entry.qty) || entry.qty < 0) {
-            issues.push({ path: `${prefix}.qty`, message: '必须是非负有限数字' });
-            ok = false;
-          } else {
-            item.qty = entry.qty;
-          }
-        }
-        if (entry.desc !== undefined) {
-          if (typeof entry.desc !== 'string') {
-            issues.push({ path: `${prefix}.desc`, message: '必须是字符串' });
-            ok = false;
-          } else if (entry.desc.trim()) {
-            item.desc = entry.desc.trim();
-          }
-        }
-        if (entry.carried !== undefined) {
-          if (typeof entry.carried !== 'boolean') {
-            issues.push({ path: `${prefix}.carried`, message: '必须是布尔值' });
-            ok = false;
-          } else {
-            item.carried = entry.carried;
-          }
-        }
-        if (entry.location !== undefined) {
-          if (typeof entry.location !== 'string') {
-            issues.push({ path: `${prefix}.location`, message: '必须是字符串' });
-            ok = false;
-          } else if (entry.location.trim()) {
-            item.location = entry.location.trim();
-          }
-        }
-        if (ok) valid.push(item);
-      });
-      if (valid.length) out.update = valid;
-    }
-  }
-
-  if (raw.remove !== undefined) {
+  if (raw.remove !== undefined && raw.remove !== null) {
     if (!Array.isArray(raw.remove)) {
       issues.push({ path: 'items.remove', message: '必须是字符串数组' });
     } else {
@@ -814,7 +829,7 @@ function validateScenesField(raw: unknown, issues: ValidationIssue[]): SummaryDe
   }
   const out: NonNullable<SummaryDelta['scenes']> = {};
 
-  if (raw.add !== undefined) {
+  if (raw.add !== undefined && raw.add !== null) {
     if (!Array.isArray(raw.add)) {
       issues.push({ path: 'scenes.add', message: '必须是数组' });
     } else {
@@ -827,7 +842,7 @@ function validateScenesField(raw: unknown, issues: ValidationIssue[]): SummaryDe
         }
         const path = validateNonEmptyPath(entry.path, `${prefix}.path`, issues);
         if (!path) return;
-        if (entry.desc !== undefined && typeof entry.desc !== 'string') {
+        if (entry.desc !== undefined && entry.desc !== null && typeof entry.desc !== 'string') {
           issues.push({ path: `${prefix}.desc`, message: '必须是字符串' });
           return;
         }
@@ -838,7 +853,7 @@ function validateScenesField(raw: unknown, issues: ValidationIssue[]): SummaryDe
     }
   }
 
-  if (raw.update !== undefined) {
+  if (raw.update !== undefined && raw.update !== null) {
     if (!Array.isArray(raw.update)) {
       issues.push({ path: 'scenes.update', message: '必须是数组' });
     } else {
@@ -861,7 +876,7 @@ function validateScenesField(raw: unknown, issues: ValidationIssue[]): SummaryDe
     }
   }
 
-  if (raw.reparent !== undefined) {
+  if (raw.reparent !== undefined && raw.reparent !== null) {
     if (!Array.isArray(raw.reparent)) {
       issues.push({ path: 'scenes.reparent', message: '必须是数组' });
     } else {
@@ -876,13 +891,14 @@ function validateScenesField(raw: unknown, issues: ValidationIssue[]): SummaryDe
         const newPath = validateNonEmptyPath(entry.newPath, `${prefix}.newPath`, issues);
         if (!node || !newPath) return;
         let descs: Record<string, string> | undefined;
-        if (entry.descs !== undefined) {
+        if (entry.descs !== undefined && entry.descs !== null) {
           if (!isPlainObject(entry.descs)) {
             issues.push({ path: `${prefix}.descs`, message: '必须是字符串映射对象' });
             return;
           }
           descs = {};
           for (const [k, v] of Object.entries(entry.descs)) {
+            if (v === undefined || v === null) continue;
             if (typeof v !== 'string') {
               issues.push({ path: `${prefix}.descs.${k}`, message: '必须是字符串' });
               return;
@@ -923,24 +939,27 @@ function validateNpcEntry(entry: unknown, prefix: string, issues: ValidationIssu
     issues.push({ path: `${prefix}.name`, message: '必须是非空字符串' });
     return null;
   }
-  let ok = true;
   const out: NpcDelta = { name };
   for (const key of NPC_STRING_KEYS) {
-    if (entry[key] === undefined) continue;
-    if (typeof entry[key] !== 'string') {
+    const val = entry[key];
+    if (val === undefined || val === null) continue;
+    if (key === 'age' && typeof val === 'number' && Number.isFinite(val)) {
+      out.age = String(val);
+      continue;
+    }
+    if (typeof val !== 'string') {
       issues.push({ path: `${prefix}.${key}`, message: '必须是字符串' });
-      ok = false;
     } else {
-      out[key] = entry[key].trim();
+      out[key] = val.trim();
     }
   }
   for (const key of ['important', 'follow'] as const) {
-    if (entry[key] === undefined) continue;
-    if (typeof entry[key] !== 'boolean') {
+    const val = entry[key];
+    if (val === undefined || val === null) continue;
+    if (typeof val !== 'boolean') {
       issues.push({ path: `${prefix}.${key}`, message: '必须是布尔值' });
-      ok = false;
     } else {
-      out[key] = entry[key];
+      out[key] = val;
     }
   }
   for (const key of ['affinityInner', 'affinityOuter'] as const) {
@@ -948,12 +967,11 @@ function validateNpcEntry(entry: unknown, prefix: string, issues: ValidationIssu
     const cleaned = cleanNpcAffinityLevel(entry[key]);
     if (cleaned === undefined) {
       issues.push({ path: `${prefix}.${key}`, message: '必须是 -2 到 2 的整数或 null(未知)' });
-      ok = false;
     } else {
       out[key] = cleaned;
     }
   }
-  return ok ? out : null;
+  return out;
 }
 
 function validateNpcsField(raw: unknown, issues: ValidationIssue[]): SummaryDelta['npcs'] | undefined {
@@ -965,20 +983,21 @@ function validateNpcsField(raw: unknown, issues: ValidationIssue[]): SummaryDelt
   const out: NonNullable<SummaryDelta['npcs']> = {};
 
   for (const bucket of ['add', 'update'] as const) {
-    if (raw[bucket] === undefined) continue;
-    if (!Array.isArray(raw[bucket])) {
+    const list = raw[bucket];
+    if (list === undefined || list === null) continue;
+    if (!Array.isArray(list)) {
       issues.push({ path: `npcs.${bucket}`, message: '必须是数组' });
       continue;
     }
     const valid: NpcDelta[] = [];
-    raw[bucket].forEach((entry, idx) => {
+    list.forEach((entry, idx) => {
       const cleaned = validateNpcEntry(entry, `npcs.${bucket}[${idx}]`, issues);
       if (cleaned) valid.push(cleaned);
     });
     if (valid.length) out[bucket] = valid;
   }
 
-  if (raw.remove !== undefined) {
+  if (raw.remove !== undefined && raw.remove !== null) {
     if (!Array.isArray(raw.remove)) {
       issues.push({ path: 'npcs.remove', message: '必须是字符串数组' });
     } else {
@@ -1010,7 +1029,7 @@ function validatePlansField(
   const updatedKeys = new Set<string>(existing?.updateKeys);
   const resolvedKeys = existing?.resolveKeys;
 
-  if (raw.add !== undefined) {
+  if (raw.add !== undefined && raw.add !== null) {
     if (!Array.isArray(raw.add)) {
       issues.push({ path: 'plans.add', message: '必须是数组' });
     } else {
@@ -1027,7 +1046,7 @@ function validatePlansField(
           return;
         }
         let kind: 'plan' | 'suspense' = 'plan';
-        if (entry.kind !== undefined) {
+        if (entry.kind !== undefined && entry.kind !== null) {
           if (entry.kind !== 'plan' && entry.kind !== 'suspense') {
             issues.push({ path: `${prefix}.kind`, message: '只能是 "plan" 或 "suspense"' });
             return;
@@ -1035,14 +1054,14 @@ function validatePlansField(
           kind = entry.kind;
         }
         const item: NonNullable<NonNullable<SummaryDelta['plans']>['add']>[number] = { kind, content };
-        if (entry.createdTime !== undefined) {
+        if (entry.createdTime !== undefined && entry.createdTime !== null) {
           if (typeof entry.createdTime !== 'string') {
             issues.push({ path: `${prefix}.createdTime`, message: '必须是字符串' });
             return;
           }
           if (entry.createdTime.trim()) item.createdTime = entry.createdTime.trim();
         }
-        if (entry.targetTime !== undefined) {
+        if (entry.targetTime !== undefined && entry.targetTime !== null) {
           if (typeof entry.targetTime !== 'string') {
             issues.push({ path: `${prefix}.targetTime`, message: '必须是字符串' });
             return;
@@ -1055,7 +1074,7 @@ function validatePlansField(
     }
   }
 
-  if (raw.update !== undefined) {
+  if (raw.update !== undefined && raw.update !== null) {
     if (!Array.isArray(raw.update)) {
       issues.push({ path: 'plans.update', message: '必须是数组' });
     } else {
@@ -1082,14 +1101,14 @@ function validatePlansField(
           return;
         }
         const item: PlanUpdateItem = { id: String(entry.id).trim() };
-        if (entry.content !== undefined) {
+        if (entry.content !== undefined && entry.content !== null) {
           if (typeof entry.content !== 'string') {
             issues.push({ path: `${prefix}.content`, message: '必须是字符串' });
             return;
           }
           if (entry.content.trim()) item.content = entry.content.trim();
         }
-        if (entry.targetTime !== undefined) {
+        if (entry.targetTime !== undefined && entry.targetTime !== null) {
           if (typeof entry.targetTime !== 'string') {
             issues.push({ path: `${prefix}.targetTime`, message: '必须是字符串' });
             return;
@@ -1107,7 +1126,7 @@ function validatePlansField(
     }
   }
 
-  if (raw.resolve !== undefined) {
+  if (raw.resolve !== undefined && raw.resolve !== null) {
     if (!Array.isArray(raw.resolve)) {
       issues.push({ path: 'plans.resolve', message: '必须是数组' });
     } else {
@@ -1153,14 +1172,14 @@ function validatePlansField(
           return;
         }
         let outcome: PlanOutcome | undefined;
-        if (entry.outcome !== undefined) {
+        if (entry.outcome !== undefined && entry.outcome !== null) {
           if (entry.outcome !== 'done' && entry.outcome !== 'cancelled' && entry.outcome !== 'failed') {
             issues.push({ path: `${prefix}.outcome`, message: '只能是 "done"、"cancelled" 或 "failed"' });
             return;
           }
           outcome = entry.outcome;
         }
-        if (entry.reason !== undefined && typeof entry.reason !== 'string') {
+        if (entry.reason !== undefined && entry.reason !== null && typeof entry.reason !== 'string') {
           issues.push({ path: `${prefix}.reason`, message: '必须是字符串' });
           return;
         }
@@ -1188,7 +1207,7 @@ function validateLifeDetailsField(
   }
   const out: NonNullable<SummaryDelta['lifeDetails']> = {};
 
-  if (raw.add !== undefined) {
+  if (raw.add !== undefined && raw.add !== null) {
     if (!Array.isArray(raw.add)) {
       issues.push({ path: 'lifeDetails.add', message: '必须是数组' });
     } else {
@@ -1204,47 +1223,42 @@ function validateLifeDetailsField(
           issues.push({ path: `${prefix}.text`, message: '必须是非空字符串' });
           return;
         }
-        let ok = true;
         const item: LifeDetailAdd = { text };
-        if (entry.subject !== undefined) {
+        if (entry.subject !== undefined && entry.subject !== null) {
           if (typeof entry.subject !== 'string') {
             issues.push({ path: `${prefix}.subject`, message: '必须是字符串' });
-            ok = false;
           } else if (entry.subject.trim()) {
             item.subject = entry.subject.trim();
           }
         }
-        if (entry.topics !== undefined) {
+        if (entry.topics !== undefined && entry.topics !== null) {
           if (!isStringArray(entry.topics)) {
             issues.push({ path: `${prefix}.topics`, message: '必须是字符串数组' });
-            ok = false;
           } else {
             item.topics = entry.topics.map(s => s.trim()).filter(Boolean);
           }
         }
-        if (entry.anchors !== undefined) {
+        if (entry.anchors !== undefined && entry.anchors !== null) {
           if (!isStringArray(entry.anchors)) {
             issues.push({ path: `${prefix}.anchors`, message: '必须是字符串数组' });
-            ok = false;
           } else {
             item.anchors = entry.anchors.map(s => s.trim()).filter(Boolean);
           }
         }
-        if (entry.until !== undefined) {
+        if (entry.until !== undefined && entry.until !== null) {
           if (typeof entry.until !== 'string') {
             issues.push({ path: `${prefix}.until`, message: '必须是字符串' });
-            ok = false;
           } else if (entry.until.trim()) {
             item.until = entry.until.trim();
           }
         }
-        if (ok) valid.push(item);
+        valid.push(item);
       });
       if (valid.length) out.add = valid;
     }
   }
 
-  if (raw.update !== undefined) {
+  if (raw.update !== undefined && raw.update !== null) {
     if (!Array.isArray(raw.update)) {
       issues.push({ path: 'lifeDetails.update', message: '必须是数组' });
     } else {
@@ -1265,62 +1279,57 @@ function validateLifeDetailsField(
           });
           return;
         }
-        let ok = true;
         const item: LifeDetailUpdate = { id: String(entry.id).trim() };
-        if (entry.subject !== undefined) {
+        if (entry.subject !== undefined && entry.subject !== null) {
           if (typeof entry.subject !== 'string') {
             issues.push({ path: `${prefix}.subject`, message: '必须是字符串' });
-            ok = false;
           } else if (entry.subject.trim()) {
             item.subject = entry.subject.trim();
           }
         }
-        if (entry.text !== undefined) {
+        if (entry.text !== undefined && entry.text !== null) {
           if (typeof entry.text !== 'string') {
             issues.push({ path: `${prefix}.text`, message: '必须是字符串' });
-            ok = false;
           } else if (entry.text.trim()) {
             item.text = entry.text.trim();
           }
         }
-        if (entry.topics !== undefined) {
+        if (entry.topics !== undefined && entry.topics !== null) {
           if (!isStringArray(entry.topics)) {
             issues.push({ path: `${prefix}.topics`, message: '必须是字符串数组' });
-            ok = false;
           } else {
             item.topics = entry.topics.map(s => s.trim()).filter(Boolean);
           }
         }
-        if (entry.anchors !== undefined) {
+        if (entry.anchors !== undefined && entry.anchors !== null) {
           if (!isStringArray(entry.anchors)) {
             issues.push({ path: `${prefix}.anchors`, message: '必须是字符串数组' });
-            ok = false;
           } else {
             item.anchors = entry.anchors.map(s => s.trim()).filter(Boolean);
           }
         }
-        if (entry.until !== undefined) {
+        if (entry.until !== undefined && entry.until !== null) {
           if (typeof entry.until !== 'string') {
             issues.push({ path: `${prefix}.until`, message: '必须是字符串' });
-            ok = false;
           } else {
             item.until = entry.until.trim();
           }
         }
-        if (ok) valid.push(item);
+        valid.push(item);
       });
       if (valid.length) out.update = valid;
     }
   }
 
   for (const bucket of ['archive', 'remove'] as const) {
-    if (raw[bucket] === undefined) continue;
-    if (!Array.isArray(raw[bucket])) {
+    const list = raw[bucket];
+    if (list === undefined || list === null) continue;
+    if (!Array.isArray(list)) {
       issues.push({ path: `lifeDetails.${bucket}`, message: '必须是编号字符串数组' });
       continue;
     }
     const valid: string[] = [];
-    raw[bucket].forEach((entry, idx) => {
+    list.forEach((entry, idx) => {
       if (!isValidDetailRef(entry, lifeDetailCount)) {
         issues.push({
           path: `lifeDetails.${bucket}[${idx}]`,
@@ -1352,7 +1361,7 @@ function validateKnowledgeShape(
   }
   const out: NonNullable<SummaryDelta['knowledge']> = {};
 
-  if (raw.add !== undefined) {
+  if (raw.add !== undefined && raw.add !== null) {
     if (!Array.isArray(raw.add)) {
       issues.push({ path: 'knowledge.add', message: '必须是数组' });
     } else {
@@ -1379,7 +1388,7 @@ function validateKnowledgeShape(
     }
   }
 
-  if (raw.update !== undefined) {
+  if (raw.update !== undefined && raw.update !== null) {
     if (!Array.isArray(raw.update)) {
       issues.push({ path: 'knowledge.update', message: '必须是数组' });
     } else {
@@ -1411,7 +1420,7 @@ function validateKnowledgeShape(
     }
   }
 
-  if (raw.remove !== undefined) {
+  if (raw.remove !== undefined && raw.remove !== null) {
     if (!Array.isArray(raw.remove)) {
       issues.push({ path: 'knowledge.remove', message: '必须是编号字符串数组' });
     } else {
@@ -1459,7 +1468,7 @@ function validateVarsField(raw: unknown, issues: ValidationIssue[]): VarOp[] | u
       return;
     }
     const vo: VarOp = { op, path: entry.path };
-    if (entry.key !== undefined) {
+    if (entry.key !== undefined && entry.key !== null) {
       if (typeof entry.key !== 'string' && !(typeof entry.key === 'number' && Number.isFinite(entry.key))) {
         issues.push({ path: `${prefix}.key`, message: '必须是字符串或有限数字' });
         return;
@@ -1468,10 +1477,10 @@ function validateVarsField(raw: unknown, issues: ValidationIssue[]): VarOp[] | u
     }
     let resolvedValue: JsonValue | undefined;
     let hasValue = false;
-    if ('value' in entry && entry.value !== undefined) {
+    if (entry.value !== undefined && entry.value !== null) {
       resolvedValue = entry.value as JsonValue;
       hasValue = true;
-    } else if (typeof entry.valueJson === 'string') {
+    } else if (typeof entry.valueJson === 'string' && entry.valueJson.trim()) {
       try {
         resolvedValue = JSON.parse(entry.valueJson) as JsonValue;
         hasValue = true;
@@ -1479,7 +1488,10 @@ function validateVarsField(raw: unknown, issues: ValidationIssue[]): VarOp[] | u
         issues.push({ path: `${prefix}.valueJson`, message: '不是合法 JSON 字符串' });
         return;
       }
-    } else if (entry.valueJson !== undefined) {
+    } else if ('value' in entry && entry.value === null) {
+      resolvedValue = null;
+      hasValue = true;
+    } else if (entry.valueJson !== undefined && entry.valueJson !== null) {
       issues.push({ path: `${prefix}.valueJson`, message: '必须是合法 JSON 字符串' });
       return;
     }
@@ -1590,7 +1602,7 @@ export function validateSummaryDelta(
   }
 
   if (issues.length === 0 && partial.summary) {
-    return { ok: true, value: partial as ValidatedSummaryDelta };
+    return { ok: true, value: { ...partial, summary: partial.summary } };
   }
   return {
     ok: false,
@@ -1599,20 +1611,48 @@ export function validateSummaryDelta(
   };
 }
 
-function concatOpt<T>(a?: T[], b?: T[]): T[] | undefined {
-  if (!a?.length) return b?.length ? [...b] : undefined;
-  if (!b?.length) return [...a];
-  return [...a, ...b];
+function stableJson(v: unknown): string {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
+  const rec = v as Record<string, unknown>;
+  const keys = Object.keys(rec)
+    .filter(k => rec[k] !== undefined)
+    .sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${stableJson(rec[k])}`).join(',')}}`;
 }
 
-export function mergeSummaryDeltas(base: Partial<SummaryDelta>, patch: Partial<SummaryDelta>): Partial<SummaryDelta> {
+function concatOpt<T>(a?: T[], b?: T[], dedupeAcrossBase = false): T[] | undefined {
+  if (!a?.length) return b?.length ? [...b] : undefined;
+  if (!b?.length) return [...a];
+  if (!dedupeAcrossBase) return [...a, ...b];
+  const seen = new Set(a.map(stableJson));
+  const out = [...a];
+  for (const item of b) {
+    const key = stableJson(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+function mergeDeltaImpl(
+  base: Partial<SummaryDelta>,
+  patch: Partial<SummaryDelta>,
+  dedupeArrays: boolean,
+): Partial<SummaryDelta> {
   const out: Partial<SummaryDelta> = { ...base };
 
   if (patch.summary !== undefined) out.summary = patch.summary;
   if (patch.time !== undefined) out.time = patch.time;
   if (patch.timeStart !== undefined) out.timeStart = patch.timeStart;
   if (patch.timeEnd !== undefined) out.timeEnd = patch.timeEnd;
-  if (patch.location !== undefined) out.location = patch.location;
+  if (patch.location !== undefined) {
+    if (patch.location !== base.location && patch.locationPath === undefined) {
+      delete out.locationPath;
+    }
+    out.location = patch.location;
+  }
   if (patch.locationPath !== undefined) out.locationPath = [...patch.locationPath];
   if (patch.sceneFocus !== undefined) out.sceneFocus = patch.sceneFocus;
 
@@ -1621,57 +1661,102 @@ export function mergeSummaryDeltas(base: Partial<SummaryDelta>, patch: Partial<S
   }
 
   if (patch.items) {
-    const add = concatOpt(base.items?.add, patch.items.add);
-    const update = concatOpt(base.items?.update, patch.items.update);
-    const remove = concatOpt(base.items?.remove, patch.items.remove);
-    out.items = { ...(add ? { add } : {}), ...(update ? { update } : {}), ...(remove ? { remove } : {}) };
+    const add = concatOpt(base.items?.add, patch.items.add, dedupeArrays);
+    const update = concatOpt(base.items?.update, patch.items.update, dedupeArrays);
+    const remove = concatOpt(base.items?.remove, patch.items.remove, dedupeArrays);
+    const merged = { ...(add ? { add } : {}), ...(update ? { update } : {}), ...(remove ? { remove } : {}) };
+    if (Object.keys(merged).length > 0) out.items = merged;
   }
 
   if (patch.scenes) {
-    const add = concatOpt(base.scenes?.add, patch.scenes.add);
-    const update = concatOpt(base.scenes?.update, patch.scenes.update);
-    const reparent = concatOpt(base.scenes?.reparent, patch.scenes.reparent);
-    out.scenes = { ...(add ? { add } : {}), ...(update ? { update } : {}), ...(reparent ? { reparent } : {}) };
+    const add = concatOpt(base.scenes?.add, patch.scenes.add, dedupeArrays);
+    const update = concatOpt(base.scenes?.update, patch.scenes.update, dedupeArrays);
+    const reparent = concatOpt(base.scenes?.reparent, patch.scenes.reparent, dedupeArrays);
+    const merged = {
+      ...(add ? { add } : {}),
+      ...(update ? { update } : {}),
+      ...(reparent ? { reparent } : {}),
+    };
+    if (Object.keys(merged).length > 0) out.scenes = merged;
   }
 
   if (patch.npcs) {
-    const add = concatOpt(base.npcs?.add, patch.npcs.add);
-    const update = concatOpt(base.npcs?.update, patch.npcs.update);
-    const remove = concatOpt(base.npcs?.remove, patch.npcs.remove);
-    out.npcs = { ...(add ? { add } : {}), ...(update ? { update } : {}), ...(remove ? { remove } : {}) };
+    const add = concatOpt(base.npcs?.add, patch.npcs.add, dedupeArrays);
+    const update = concatOpt(base.npcs?.update, patch.npcs.update, dedupeArrays);
+    const remove = concatOpt(base.npcs?.remove, patch.npcs.remove, dedupeArrays);
+    const merged = { ...(add ? { add } : {}), ...(update ? { update } : {}), ...(remove ? { remove } : {}) };
+    if (Object.keys(merged).length > 0) out.npcs = merged;
   }
 
   if (patch.plans) {
-    const add = concatOpt(base.plans?.add, patch.plans.add);
-    const update = concatOpt(base.plans?.update, patch.plans.update);
-    const resolve = concatOpt(base.plans?.resolve, patch.plans.resolve);
-    out.plans = { ...(add ? { add } : {}), ...(update ? { update } : {}), ...(resolve ? { resolve } : {}) };
+    const add = concatOpt(base.plans?.add, patch.plans.add, dedupeArrays);
+    const update = concatOpt(base.plans?.update, patch.plans.update, dedupeArrays);
+    const resolve = concatOpt(base.plans?.resolve, patch.plans.resolve, dedupeArrays);
+    const merged = {
+      ...(add ? { add } : {}),
+      ...(update ? { update } : {}),
+      ...(resolve ? { resolve } : {}),
+    };
+    if (Object.keys(merged).length > 0) out.plans = merged;
   }
 
   if (patch.lifeDetails) {
-    const add = concatOpt(base.lifeDetails?.add, patch.lifeDetails.add);
-    const update = concatOpt(base.lifeDetails?.update, patch.lifeDetails.update);
-    const archive = concatOpt(base.lifeDetails?.archive, patch.lifeDetails.archive);
-    const remove = concatOpt(base.lifeDetails?.remove, patch.lifeDetails.remove);
-    out.lifeDetails = {
+    const add = concatOpt(base.lifeDetails?.add, patch.lifeDetails.add, dedupeArrays);
+    const update = concatOpt(base.lifeDetails?.update, patch.lifeDetails.update, dedupeArrays);
+    const archive = concatOpt(base.lifeDetails?.archive, patch.lifeDetails.archive, dedupeArrays);
+    const remove = concatOpt(base.lifeDetails?.remove, patch.lifeDetails.remove, dedupeArrays);
+    const merged = {
       ...(add ? { add } : {}),
       ...(update ? { update } : {}),
       ...(archive ? { archive } : {}),
       ...(remove ? { remove } : {}),
     };
+    if (Object.keys(merged).length > 0) out.lifeDetails = merged;
   }
 
   if (patch.knowledge) {
-    const add = concatOpt(base.knowledge?.add, patch.knowledge.add);
-    const update = concatOpt(base.knowledge?.update, patch.knowledge.update);
-    const remove = concatOpt(base.knowledge?.remove, patch.knowledge.remove);
-    out.knowledge = { ...(add ? { add } : {}), ...(update ? { update } : {}), ...(remove ? { remove } : {}) };
+    const add = concatOpt(base.knowledge?.add, patch.knowledge.add, dedupeArrays);
+    const update = concatOpt(base.knowledge?.update, patch.knowledge.update, dedupeArrays);
+    const remove = concatOpt(base.knowledge?.remove, patch.knowledge.remove, dedupeArrays);
+    const merged = { ...(add ? { add } : {}), ...(update ? { update } : {}), ...(remove ? { remove } : {}) };
+    if (Object.keys(merged).length > 0) out.knowledge = merged;
   }
 
   if (patch.vars) {
-    out.vars = concatOpt(base.vars, patch.vars);
+    const vars = concatOpt(base.vars, patch.vars, dedupeArrays);
+    if (vars) out.vars = vars;
   }
 
+  return out;
+}
+
+export function mergeSummaryDeltas(base: Partial<SummaryDelta>, patch: Partial<SummaryDelta>): Partial<SummaryDelta> {
+  return mergeDeltaImpl(base, patch, false);
+}
+
+/** 跨修复轮合并已通过的域增量:对数组桶与变量命令去重,防止模型重调已 ok:true 工具造成双倍累加。 */
+export function mergeAcrossRepairTurns(
+  base: Partial<SummaryDelta>,
+  patch: Partial<SummaryDelta>,
+): Partial<SummaryDelta> {
+  return mergeDeltaImpl(base, patch, true);
+}
+
+export function mergeRecordSummaryFields(
+  base: Partial<RecordSummaryFields>,
+  patch: Partial<RecordSummaryFields>,
+): Partial<RecordSummaryFields> {
+  const out: Partial<RecordSummaryFields> = { ...base };
+  if (patch.summary !== undefined) out.summary = patch.summary;
+  if (patch.timeStart !== undefined) out.timeStart = patch.timeStart;
+  if (patch.timeEnd !== undefined) out.timeEnd = patch.timeEnd;
+  if (patch.location !== undefined) {
+    if (patch.location !== base.location && patch.locationPath === undefined) {
+      delete out.locationPath;
+    }
+    out.location = patch.location;
+  }
+  if (patch.locationPath !== undefined) out.locationPath = [...patch.locationPath];
   return out;
 }
 
@@ -1693,12 +1778,22 @@ function collectPlanRefKeys(
   return keys;
 }
 
+function pickRecordSummaryFields(slice: Partial<SummaryDelta>): Partial<RecordSummaryFields> {
+  const out: Partial<RecordSummaryFields> = {};
+  if (slice.summary !== undefined) out.summary = slice.summary;
+  if (slice.timeStart !== undefined) out.timeStart = slice.timeStart;
+  if (slice.timeEnd !== undefined) out.timeEnd = slice.timeEnd;
+  if (slice.location !== undefined) out.location = slice.location;
+  if (slice.locationPath !== undefined) out.locationPath = [...slice.locationPath];
+  return out;
+}
+
 function validateSingleToolCall(
   name: SummaryToolName,
   args: Record<string, unknown>,
   ctx: SummaryValidationContext,
   extra: {
-    existingSummary?: string;
+    existingRecordSummary?: Partial<RecordSummaryFields>;
     existingPlanUpdateKeys?: ReadonlySet<string>;
     existingPlanResolveKeys?: ReadonlySet<string>;
   } = {},
@@ -1706,13 +1801,27 @@ function validateSingleToolCall(
   const issues: ValidationIssue[] = [];
   const slice: Partial<SummaryDelta> = {};
 
+  if ((name === 'update_knowledge' && !ctx.includeKnowledge) || (name === 'update_vars' && !ctx.includeVars)) {
+    return { issues, slice };
+  }
+
+  const allowed = TOOL_ALLOWED_KEYS[name];
+  const unknownKeys = Object.keys(args).filter(k => !allowed.has(k));
+  if (unknownKeys.length > 0) {
+    issues.push({
+      path: name,
+      message: `包含未定义参数 ${unknownKeys.join(', ')}(仅允许: ${[...allowed].join(', ')})`,
+    });
+  }
+
   switch (name) {
     case 'record_summary': {
+      const prior = extra.existingRecordSummary;
       const rawSummary = args.summary;
       if (rawSummary !== undefined && rawSummary !== null && typeof rawSummary !== 'string') {
         issues.push({ path: 'summary', message: '必须是字符串' });
       } else {
-        const summary = nonEmptyString(rawSummary) ?? nonEmptyString(extra.existingSummary);
+        const summary = nonEmptyString(rawSummary) ?? nonEmptyString(prior?.summary);
         if (!summary) issues.push({ path: 'summary', message: '必须提供非空摘要正文 summary' });
         else slice.summary = summary;
       }
@@ -1720,27 +1829,43 @@ function validateSingleToolCall(
       if (args.timeStart !== undefined && args.timeStart !== null) {
         if (typeof args.timeStart !== 'string') issues.push({ path: 'timeStart', message: '必须是字符串' });
         else if (args.timeStart.trim()) slice.timeStart = args.timeStart.trim();
+      } else if (prior?.timeStart) {
+        slice.timeStart = prior.timeStart;
       }
+
       if (args.timeEnd !== undefined && args.timeEnd !== null) {
         if (typeof args.timeEnd !== 'string') issues.push({ path: 'timeEnd', message: '必须是字符串' });
         else if (args.timeEnd.trim()) slice.timeEnd = args.timeEnd.trim();
+      } else if (prior?.timeEnd) {
+        slice.timeEnd = prior.timeEnd;
       }
+
       if (!ctx.hasTimeTags) {
         if (!slice.timeStart) issues.push({ path: 'timeStart', message: '正文无时间标签,必须提供非空 timeStart' });
         if (!slice.timeEnd) issues.push({ path: 'timeEnd', message: '正文无时间标签,必须提供非空 timeEnd' });
       }
+
+      let locationChanged = false;
       if (args.location !== undefined && args.location !== null) {
         if (typeof args.location !== 'string') issues.push({ path: 'location', message: '必须是字符串' });
-        else if (args.location.trim()) slice.location = args.location.trim();
+        else if (args.location.trim()) {
+          slice.location = args.location.trim();
+          locationChanged = slice.location !== prior?.location;
+        }
+      } else if (prior?.location) {
+        slice.location = prior.location;
       }
+
       if (args.locationPath !== undefined && args.locationPath !== null) {
         if (!isStringArray(args.locationPath)) issues.push({ path: 'locationPath', message: '必须是字符串数组' });
         else slice.locationPath = args.locationPath.map(s => s.trim()).filter(Boolean);
+      } else if (!locationChanged && prior?.locationPath !== undefined) {
+        slice.locationPath = [...prior.locationPath];
       }
       return { issues, slice };
     }
     case 'update_scene_focus': {
-      if (args.clear !== undefined && typeof args.clear !== 'boolean') {
+      if (args.clear !== undefined && args.clear !== null && typeof args.clear !== 'boolean') {
         issues.push({ path: 'clear', message: '必须是布尔值' });
         return { issues, slice };
       }
@@ -1763,21 +1888,33 @@ function validateSingleToolCall(
     case 'update_protagonist': {
       const protagonist = validateProtagonistField(args, issues);
       if (protagonist) slice.protagonist = protagonist;
+      if (issues.length === 0 && !slice.protagonist) {
+        issues.push({ path: name, message: '未提供任何有效主角变更字段(无变化请不要调用此工具)' });
+      }
       return { issues, slice };
     }
     case 'update_items': {
       const items = validateItemsField(args, issues);
       if (items) slice.items = items;
+      if (issues.length === 0 && !slice.items) {
+        issues.push({ path: name, message: '未提供任何有效物品变更(无变化请不要调用此工具)' });
+      }
       return { issues, slice };
     }
     case 'update_scenes': {
       const scenes = validateScenesField(args, issues);
       if (scenes) slice.scenes = scenes;
+      if (issues.length === 0 && !slice.scenes) {
+        issues.push({ path: name, message: '未提供任何有效地点变更(无变化请不要调用此工具)' });
+      }
       return { issues, slice };
     }
     case 'update_npcs': {
       const npcs = validateNpcsField(args, issues);
       if (npcs) slice.npcs = npcs;
+      if (issues.length === 0 && !slice.npcs) {
+        issues.push({ path: name, message: '未提供任何有效 NPC 变更(无变化请不要调用此工具)' });
+      }
       return { issues, slice };
     }
     case 'update_plans': {
@@ -1786,21 +1923,32 @@ function validateSingleToolCall(
         resolveKeys: extra.existingPlanResolveKeys,
       });
       if (plans) slice.plans = plans;
+      if (issues.length === 0 && !slice.plans) {
+        issues.push({ path: name, message: '未提供任何有效计划变更(无变化请不要调用此工具)' });
+      }
       return { issues, slice };
     }
     case 'update_life_details': {
       const lifeDetails = validateLifeDetailsField(args, ctx.lifeDetailCount, issues);
       if (lifeDetails) slice.lifeDetails = lifeDetails;
+      if (issues.length === 0 && !slice.lifeDetails) {
+        issues.push({ path: name, message: '未提供任何有效生活小档案变更(无变化请不要调用此工具)' });
+      }
       return { issues, slice };
     }
     case 'update_knowledge': {
-      if (!ctx.includeKnowledge) return { issues, slice };
       const knowledge = validateKnowledgeShape(args, ctx.knowledgeCount, issues);
       if (knowledge) slice.knowledge = knowledge;
+      if (issues.length === 0 && !slice.knowledge) {
+        issues.push({ path: name, message: '未提供任何有效了解清单变更(无变化请不要调用此工具)' });
+      }
       return { issues, slice };
     }
     case 'update_vars': {
-      if (!ctx.includeVars) return { issues, slice };
+      if (!Array.isArray(args.ops) || args.ops.length === 0) {
+        issues.push({ path: 'ops', message: '必须提供非空变量命令数组 ops' });
+        return { issues, slice };
+      }
       const vars = validateVarsField(args.ops, issues);
       if (vars) slice.vars = vars;
       return { issues, slice };
@@ -1819,47 +1967,56 @@ export function mergeAndValidateSummaryToolCalls(
   opts: {
     requireSummary?: boolean;
     existingSummary?: string;
+    existingRecordSummary?: Partial<RecordSummaryFields>;
     existingPlans?: SummaryDelta['plans'];
   } = {},
 ): ToolMergeValidationOutput {
   const requireSummary = opts.requireSummary ?? true;
   const validToolCallIds = new Set<string>();
+  const priorRecord: Partial<RecordSummaryFields> | undefined =
+    opts.existingRecordSummary ?? (opts.existingSummary ? { summary: opts.existingSummary } : undefined);
 
   if (toolCalls.length === 0) {
     // 某些模型在带 tools 时仍直接把 JSON 写在正文里:允许回退解析正文 JSON,避免白白重发一轮。
-    const parsed = extractJsonObject<unknown>(content);
-    if (isPlainObject(parsed)) {
-      const result = validateSummaryDelta(parsed, ctx);
+    const parsed = parseJsonObjectRaw(content);
+    if (parsed) {
+      const enriched = priorRecord
+        ? {
+            ...(priorRecord.summary ? { summary: priorRecord.summary } : {}),
+            ...(priorRecord.timeStart ? { timeStart: priorRecord.timeStart } : {}),
+            ...(priorRecord.timeEnd ? { timeEnd: priorRecord.timeEnd } : {}),
+            ...(priorRecord.location ? { location: priorRecord.location } : {}),
+            ...(priorRecord.locationPath ? { locationPath: priorRecord.locationPath } : {}),
+            ...parsed,
+          }
+        : parsed;
+      const result = validateSummaryDelta(enriched, ctx);
       return {
+        kind: 'contentFallback',
         result,
-        validToolCallIds,
-        usedContentFallback: true,
-        validatedDelta: {},
         fallbackPartial: result.ok ? result.value : (result.partial ?? {}),
       };
     }
     return {
-      result: {
-        ok: false,
-        issues: [
-          {
-            path: 'tools',
-            message: requireSummary
-              ? '未调用 record_summary 工具,且正文未包含有效 JSON'
-              : '修复轮未调用任何工具',
-          },
-        ],
-      },
+      kind: 'toolCalls',
+      ok: false,
+      issues: [
+        {
+          path: 'tools',
+          message: requireSummary
+            ? '未调用 record_summary 工具,且正文未包含有效 JSON'
+            : '修复轮未调用任何工具',
+        },
+      ],
       validToolCallIds,
-      usedContentFallback: false,
       validatedDelta: {},
-      fallbackPartial: {},
+      recordSummaryPartial: {},
     };
   }
 
   const allIssues: ValidationIssue[] = [];
   let validatedDelta: Partial<SummaryDelta> = {};
-  let fallbackPartial: Partial<SummaryDelta> = {};
+  let recordSummaryPartial: Partial<RecordSummaryFields> = {};
   let sawRecordSummary = false;
   const acceptedPlanUpdateKeys = collectPlanRefKeys(opts.existingPlans?.update, ctx.openPlanCount);
   const acceptedPlanResolveKeys = collectPlanRefKeys(opts.existingPlans?.resolve, ctx.openPlanCount);
@@ -1867,8 +2024,8 @@ export function mergeAndValidateSummaryToolCalls(
   for (const tc of toolCalls) {
     const rawName = tc.function.name;
     const rawArgs = tc.function.arguments ?? '';
-    const parsedArgs = rawArgs.trim() === '' ? {} : extractJsonObject<unknown>(rawArgs);
-    if (!isPlainObject(parsedArgs)) {
+    const parsedArgs = rawArgs.trim() === '' ? {} : parseJsonObjectRaw(rawArgs);
+    if (!parsedArgs) {
       allIssues.push({
         path: rawName,
         message: '工具参数不是合法 JSON 对象',
@@ -1889,8 +2046,9 @@ export function mergeAndValidateSummaryToolCalls(
     const name = rawName;
     if (name === 'record_summary') sawRecordSummary = true;
 
+    const currentPriorRecord = mergeRecordSummaryFields(priorRecord ?? {}, recordSummaryPartial);
     const { issues, slice } = validateSingleToolCall(name, parsedArgs, ctx, {
-      existingSummary: opts.existingSummary,
+      existingRecordSummary: Object.keys(currentPriorRecord).length > 0 ? currentPriorRecord : undefined,
       existingPlanUpdateKeys: acceptedPlanUpdateKeys,
       existingPlanResolveKeys: acceptedPlanResolveKeys,
     });
@@ -1900,6 +2058,9 @@ export function mergeAndValidateSummaryToolCalls(
     if (issues.length === 0) {
       validToolCallIds.add(tc.id);
       validatedDelta = mergeSummaryDeltas(validatedDelta, slice);
+      if (name === 'record_summary') {
+        recordSummaryPartial = mergeRecordSummaryFields(recordSummaryPartial, pickRecordSummaryFields(slice));
+      }
       if (name === 'update_plans' && slice.plans) {
         for (const k of collectPlanRefKeys(slice.plans.update, ctx.openPlanCount)) {
           acceptedPlanUpdateKeys.add(k);
@@ -1908,8 +2069,11 @@ export function mergeAndValidateSummaryToolCalls(
           acceptedPlanResolveKeys.add(k);
         }
       }
-    } else if (name === 'record_summary' && slice.summary) {
-      fallbackPartial = mergeSummaryDeltas(fallbackPartial, slice);
+    } else if (name === 'record_summary') {
+      const partialFields = pickRecordSummaryFields(slice);
+      if (Object.keys(partialFields).length > 0) {
+        recordSummaryPartial = mergeRecordSummaryFields(partialFields, recordSummaryPartial);
+      }
     }
   }
 
@@ -1920,26 +2084,13 @@ export function mergeAndValidateSummaryToolCalls(
     });
   }
 
-  if (allIssues.length === 0 && (validatedDelta.summary || !requireSummary)) {
-    return {
-      result: { ok: true, value: validatedDelta as ValidatedSummaryDelta },
-      validToolCallIds,
-      usedContentFallback: false,
-      validatedDelta,
-      fallbackPartial,
-    };
-  }
-  const combinedPartial = mergeSummaryDeltas(validatedDelta, fallbackPartial);
   return {
-    result: {
-      ok: false,
-      issues: allIssues,
-      ...(Object.keys(combinedPartial).length > 0 ? { partial: combinedPartial } : {}),
-    },
+    kind: 'toolCalls',
+    ok: allIssues.length === 0 && (Boolean(validatedDelta.summary) || !requireSummary),
+    issues: allIssues,
     validToolCallIds,
-    usedContentFallback: false,
     validatedDelta,
-    fallbackPartial,
+    recordSummaryPartial,
   };
 }
 
@@ -1990,6 +2141,15 @@ export function buildToolRepairMessages(
   return out;
 }
 
+export function buildToolNoCallRepairMessage(issues: ValidationIssue[]): { role: 'user'; content: string } {
+  const lines = [
+    '上一轮未调用所需工具,问题如下:',
+    ...issues.slice(0, 12).map(i => `- ${i.path}: ${i.message}`),
+    '请直接调用对应工具提交结果(至少调用 record_summary 提交本楼摘要),不要只在正文输出思考或说明。',
+  ];
+  return { role: 'user', content: lines.join('\n') };
+}
+
 export function buildTextRepairMessage(
   issues: ValidationIssue[],
   mode: 'summary' | 'batch' | 'resummary',
@@ -2023,26 +2183,45 @@ export function validateBatchFloors(raw: unknown, expectedCount: number): Valida
     });
   }
   const floors: BatchFloorEntry[] = [];
+  const seenN = new Set<number>();
+  let allHaveValidN = raw.floors.length === expectedCount;
+
   raw.floors.forEach((entry, idx) => {
     const prefix = `floors[${idx}]`;
     if (!isPlainObject(entry)) {
       issues.push({ path: prefix, message: '必须是对象' });
+      allHaveValidN = false;
       return;
     }
     const summary = nonEmptyString(entry.summary);
     if (!summary) {
       issues.push({ path: `${prefix}.summary`, message: '必须提供非空摘要正文 summary' });
+      allHaveValidN = false;
       return;
     }
     const item: BatchFloorEntry = { summary };
-    if (typeof entry.n === 'number' && Number.isFinite(entry.n)) item.n = entry.n;
+    if (entry.n !== undefined && entry.n !== null) {
+      if (typeof entry.n !== 'number' || !Number.isInteger(entry.n) || entry.n < 1 || entry.n > expectedCount) {
+        issues.push({ path: `${prefix}.n`, message: `楼层序号 n 必须是 1..${expectedCount} 的整数` });
+        allHaveValidN = false;
+      } else if (seenN.has(entry.n)) {
+        issues.push({ path: `${prefix}.n`, message: `楼层序号 n=${entry.n} 重复` });
+        allHaveValidN = false;
+      } else {
+        seenN.add(entry.n);
+        item.n = entry.n;
+      }
+    } else {
+      allHaveValidN = false;
+    }
     if (typeof entry.timeStart === 'string' && entry.timeStart.trim()) item.timeStart = entry.timeStart.trim();
     if (typeof entry.timeEnd === 'string' && entry.timeEnd.trim()) item.timeEnd = entry.timeEnd.trim();
     floors.push(item);
   });
 
   if (issues.length === 0 && floors.length === expectedCount) {
-    return { ok: true, value: { floors } };
+    const ordered = allHaveValidN ? floors.slice().sort((a, b) => (a.n ?? 0) - (b.n ?? 0)) : floors;
+    return { ok: true, value: { floors: ordered } };
   }
   return {
     ok: false,
@@ -2062,7 +2241,7 @@ export function validateResummary(raw: unknown): ValidationResult<{ summary: str
   return { ok: true, value: { summary } };
 }
 
-function sanitizeRewriteText(text: string, maxLen: number): string {
+export function sanitizeRewriteText(text: string, maxLen: number): string {
   return String(text || '')
     .trim()
     .replace(/^["'“”‘’`]+|["'“”‘’`]+$/g, '')
@@ -2079,8 +2258,8 @@ export function parseQueryRewriteJson(
   raw: string,
   limits: { maxQueries?: number; maxIntentLen?: number; maxQueryLen?: number } = {},
 ): { intent: string; queries: string[] } | null {
-  const parsed = extractJsonObject<unknown>(raw);
-  if (!isPlainObject(parsed)) return null;
+  const parsed = parseJsonObjectRaw(raw);
+  if (!parsed) return null;
   if (!Array.isArray(parsed.queries)) return null;
 
   const maxQueries = limits.maxQueries ?? 6;

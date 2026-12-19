@@ -34,6 +34,7 @@ import {
   parseQueryRewriteJson,
   QUERY_REWRITE_JSON_DIRECTIVE,
   QUERY_REWRITE_RESPONSE_FORMAT,
+  sanitizeRewriteText,
 } from '../structured';
 import { memory } from '../store';
 import { cleanBody } from '../timeTag';
@@ -200,12 +201,12 @@ export function parseResponse(text: string): RewriteResult {
     const line = raw.replace(/^\s*(?:[-*•]\s*)?(?:\d+[.)、]\s*)?/, '').trim();
     const im = line.match(/^INTENT\s*[:：]\s*(.+)$/i);
     if (im) {
-      intent = sanitize(im[1], MAX_INTENT_LEN);
+      intent = sanitizeRewriteText(im[1], MAX_INTENT_LEN);
       continue;
     }
     const qm = line.match(/^Q\s*\d*\s*[:：]\s*(.+)$/i);
     if (qm) {
-      const q = sanitize(qm[1]);
+      const q = sanitizeRewriteText(qm[1], MAX_QUERY_LEN);
       if (!q) continue;
       const key = q.toLowerCase();
       if (seen.has(key)) continue;
@@ -215,15 +216,6 @@ export function parseResponse(text: string): RewriteResult {
     }
   }
   return { intent, queries };
-}
-
-function sanitize(text: string, maxLen = MAX_QUERY_LEN): string {
-  return String(text || '')
-    .trim()
-    .replace(/^["'“”‘’`]+|["'“”‘’`]+$/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, maxLen);
 }
 
 /**

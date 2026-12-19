@@ -2,6 +2,7 @@ import { getContext } from '@/st/context';
 import { normalizeTemplate, type VarTemplate } from '@/memory/types';
 import { reactive, watch } from 'vue';
 import { DEFAULT_RECALL_INJECTION_DEPTH, normalizeRecallInjectionDepth } from '@/memory/vector/depth';
+import { resetCapabilityCache } from './client';
 
 /**
  * 副 API 设置(全局,跨聊天)。存进 ST 的 extension_settings(→ 服务器 settings.json),
@@ -173,8 +174,8 @@ export interface UiPrefs {
 /** 字数详尽档位:detailed=详细(默认),concise=精简(摘要/总结/二次总结字数一并降低)。仅影响内置模板。 */
 export type Verbosity = 'detailed' | 'concise';
 
-/** 副 API 结构化输出协议档位:auto=自动优先工具/JSON;tools=优先工具调用;json=仅 JSON 约束;off=纯文本提示词。 */
-export type StructuredOutputMode = 'auto' | 'tools' | 'json' | 'off';
+/** 副 API 结构化输出协议档位:auto=自动优先工具/JSON;json=仅 JSON 约束;off=纯文本提示词。 */
+export type StructuredOutputMode = 'auto' | 'json' | 'off';
 
 /**
  * 注入设置:各状态块是否注入**主模型**(生成正文的请求)。
@@ -541,10 +542,7 @@ function normalize(raw: unknown): ApiSettings {
       ? Math.floor(merged.summaryMaxRetries)
       : 1;
   merged.structuredOutputMode =
-    merged.structuredOutputMode === 'auto' ||
-    merged.structuredOutputMode === 'tools' ||
-    merged.structuredOutputMode === 'json' ||
-    merged.structuredOutputMode === 'off'
+    merged.structuredOutputMode === 'json' || merged.structuredOutputMode === 'off'
       ? merged.structuredOutputMode
       : 'auto';
   // 批量补摘参数:正整数,缺失/非法回退默认值(下限 1,避免 0 导致永不切块/死循环)
@@ -1077,6 +1075,7 @@ export function hydrateSettings(): void {
   hydrateSharedExcludes();
 
   ready = true;
+  lastCapabilityConfigFingerprint = capabilityConfigFingerprint();
   for (const cb of readyCbs.splice(0)) {
     try {
       cb();
@@ -1086,10 +1085,29 @@ export function hydrateSettings(): void {
   }
 }
 
+let lastCapabilityConfigFingerprint = '';
+
+function capabilityConfigFingerprint(): string {
+  return JSON.stringify({
+    mode: apiSettings.structuredOutputMode,
+    channels: apiSettings.channels.map(c => [c.url, c.model, c.excludeParams, c.reasoningEffort, c.stream]),
+    vector: [
+      apiSettings.vector.embedding.url,
+      apiSettings.vector.queryRewrite.url,
+      apiSettings.vector.queryRewrite.model,
+    ],
+  });
+}
+
 watch(
   apiSettings,
   () => {
     if (!ready) return; // hydrate 前不回写,防止默认值覆盖服务器设置
+    const capFp = capabilityConfigFingerprint();
+    if (capFp !== lastCapabilityConfigFingerprint) {
+      lastCapabilityConfigFingerprint = capFp;
+      resetCapabilityCache();
+    }
     persist();
   },
   { deep: true },
