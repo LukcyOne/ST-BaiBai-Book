@@ -167,24 +167,43 @@ export function resetCapabilityCache(): void {
 }
 
 const PROTOCOL_REJECT_STATUSES = new Set([400, 404, 422, 501]);
+const AMBIGUOUS_PROBE_STATUSES = new Set([400, 422, 501]);
 const NON_PROTOCOL_ERROR_RE =
-  /超时|timed?\s*out|aborted|unauthorized|authentication\s+failed|auth[\s_-]*failed|invalid[\s_-]*(?:api[\s_-]*key|token)|incorrect[\s_-]*api[\s_-]*key|permission\s+denied|rate\s*limit|too\s+many\s+requests|insufficient[\s_-]*(quota|balance|credit)|context\s*length|maximum\s+context|返回空内容|model\s+['"`][^'"`]+['"`]\s+(?:not\s+found|is\s+not\s+available|does\s+not\s+exist)/i;
+  /超时|timed?\s*out|aborted|unauthorized|authentication\s+failed|auth[\s_-]*failed|invalid[\s_-]*(?:api[\s_-]*key|token)|incorrect[\s_-]*api[\s_-]*key|permission\s+denied|permission_error|rate\s*limit|too\s+many\s+requests|insufficient[\s_-]*(quota|balance|credit)|context\s*length|maximum\s+context|overloaded_error|server_error|service\s+unavailable|internal\s+server\s+error|bad\s+gateway|gateway\s+timeout|temporarily\s+(?:unavailable|not\s+available)|返回空内容|model\s+(?:['"`][^'"`]+['"`]|[a-z0-9._:/-]+)\s+(?:not\s+found|is\s+not\s+available|does\s+not\s+exist)|(?:unknown|invalid)\s+model\b/i;
 const REJECTION_CUE_RE =
-  /not\s+support|unsupported|does\s+not\s+support|doesn'?t\s+support|no\s+endpoints?\s+found\s+that\s+support|invalid|unknown|unrecognized|unexpected|disallowed|forbidden|extra_forbidden|not\s+allowed|not\s+permitted|must\s+be|only\s+support|not\s+available|not\s+implemented|不支持|不允许|无效|未启用/i;
+  /not\s+support|unsupported|does\s+not\s+support|doesn'?t\s+support|no\s+endpoints?\s+found\s+that\s+support|invalid|unknown|unrecognized|unexpected|disallowed|forbidden|extra_forbidden|not\s+allowed|not\s+permitted|must\s+be|only\s+support|not\s+available|not\s+implemented|disabled|not\s+enabled|requires\s+(?:--[a-z0-9-]+|enabling|enable)|不支持|不允许|无效|未启用/i;
 const GENERIC_UNKNOWN_PARAM_RE =
   /\b(unsupported\s+parameter|extra_forbidden|unknown\s+field|unrecognized\s+request\s+argument|extra\s+inputs\s+are\s+not\s+permitted)\b/i;
 const UNRELATED_PARAM_RE =
-  /\b(temperature|max_tokens|presence_penalty|frequency_penalty|reasoning_effort|enable_thinking|top_p|top_k|model|messages)\b/i;
+  /\b(temperature|max_tokens|presence_penalty|frequency_penalty|reasoning_effort|enable_thinking|top_p|top_k|messages)\b/i;
 
 const CAPABILITY_KEYWORD_RE: Record<EndpointCapabilityKey, RegExp> = {
   tools:
-    /\b(tools|tool_choice|parallel_tool_calls|function_call|function\s+call(?:ing)?|function_declarations|tool\s+use|tool\s+call(?:ing)?)\b|invalid\s+schema\s+for\s+function|工具调用|函数调用/i,
+    /\b(tools|tool[\s_-]*choice|parallel_tool_calls|function[\s_-]*call(?:s|ing)?|function_declarations|tool[\s_-]*use|tool[\s_-]*call(?:s|ing)?)\b|invalid\s+schema\s+for\s+function|工具调用|函数调用/i,
   jsonSchema: /\b(json_schema|response_format|structured\s+output(?:s)?)\b|结构化输出/i,
   jsonObject: /\b(json_object|response_format|structured\s+output(?:s)?)\b|结构化输出/i,
 };
 
-const AMBIGUOUS_PROXY_STATUS_TEXT_RE =
-  /^(?:[^:：\n]+[:：]\s*)?(?:bad\s+request|unprocessable\s+(?:entity|content)|not\s+implemented)$/i;
+const AMBIGUOUS_STATUS_TEXT_RE =
+  /^(?:(?:400|422|501)\s+)?(?:bad\s+request|unprocessable\s+(?:entity|content)|not\s+implemented)$/i;
+
+function unwrapAmbiguousErrorTail(raw: string): string {
+  let tail = raw.trim();
+  for (let i = 0; i < 3; i++) {
+    const m = tail.match(/^[^:：\n]{1,40}[:：]\s*(.*)$/);
+    if (!m) break;
+    tail = m[1].trim();
+  }
+  if (tail.startsWith('{') || tail.startsWith('[')) {
+    try {
+      const info = extractEnvelopeError(JSON.parse(tail));
+      if (info?.message) tail = info.message.trim();
+    } catch {
+      // non-JSON tail
+    }
+  }
+  return tail;
+}
 
 /**
  * 判断异常是否属于端点明确拒绝某项结构化协议(tools / json_schema / json_object)。
@@ -211,13 +230,17 @@ export function isProtocolUnsupportedError(err: unknown, cap: EndpointCapability
 }
 
 /**
- * ST 非流式 /generate 遇到上游错误时会吞掉原始响应体,仅以 HTTP 200 返回 statusText。
- * 识别 400/422/501 对应的模糊错误,供调用方探测降级并在低档成功后才缓存能力。
+ * ST 代理在非流式(200 包装)或流式(透传 400/422/501)遇上游报错时可能只保留模糊状态文案。
+ * 识别此类模糊错误,供调用方探测降级并在低档成功后才缓存能力。
  */
 export function isAmbiguousProxyProtocolError(err: unknown): boolean {
-  if (!(err instanceof ApiError) || err.status !== undefined) return false;
+  if (!(err instanceof ApiError)) return false;
+  if (err.status !== undefined && !AMBIGUOUS_PROBE_STATUSES.has(err.status)) return false;
   const msg = (err.message || '').trim();
-  return Boolean(msg) && AMBIGUOUS_PROXY_STATUS_TEXT_RE.test(msg);
+  if (!msg || NON_PROTOCOL_ERROR_RE.test(msg) || UNRELATED_PARAM_RE.test(msg)) return false;
+  const tail = unwrapAmbiguousErrorTail(msg);
+  if (!tail) return err.status !== undefined;
+  return AMBIGUOUS_STATUS_TEXT_RE.test(tail);
 }
 
 export interface SignalOptions {
@@ -425,14 +448,55 @@ async function requestCompletionResultAtUrl(
     }
 
     const data = await resp.json();
-    if (data?.error) {
-      throw new ApiError(upstreamErrorMessage(data.error, data.message) || '副 API 返回错误');
+    const errInfo = extractEnvelopeError(data);
+    if (errInfo) {
+      throw new ApiError(errInfo.message || '副 API 返回错误', errInfo.status);
     }
 
     const result = extractCompletionResult(data);
     if (!result.content && !result.toolCalls.length) throw new ApiError('副 API 返回空内容');
     return result;
   });
+}
+
+export interface UpstreamErrorInfo {
+  message: string;
+  status?: number;
+}
+
+function parseHttpStatus(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 400 && value <= 599) {
+    return value;
+  }
+  if (typeof value === 'string' && /^[45]\d\d$/.test(value.trim())) {
+    return Number(value.trim());
+  }
+  return undefined;
+}
+
+function extractRawMetadataDetail(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const nested = extractEnvelopeError(JSON.parse(trimmed));
+      if (nested?.message) return nested.message;
+    } catch {
+      // fall through to raw string
+    }
+  }
+  return trimmed;
+}
+
+function formatBoundedErrorMessage(base: string, extras: string[], maxLen = 300): string {
+  if (!extras.length) return base.slice(0, maxLen);
+  const suffix = extras.join(' ');
+  if (base.length + 1 + suffix.length <= maxLen) return `${base} ${suffix}`;
+  if (suffix.length >= maxLen) return suffix.slice(0, maxLen);
+  const headBudget = maxLen - suffix.length - 1;
+  if (headBudget <= 0) return suffix.slice(0, maxLen);
+  return `${base.slice(0, headBudget).trimEnd()} ${suffix}`;
 }
 
 export function upstreamErrorMessage(err: unknown, fallbackMessage?: unknown): string {
@@ -446,12 +510,17 @@ export function upstreamErrorMessage(err: unknown, fallbackMessage?: unknown): s
     if (typeof rec.message === 'string' && rec.message.trim()) {
       const base = rec.message.trim();
       const lower = base.toLowerCase();
-      const parts = [base];
-      for (const field of ['param', 'code'] as const) {
+      const extras: string[] = [];
+      for (const field of ['param', 'code', 'type'] as const) {
         const val = typeof rec[field] === 'string' ? rec[field].trim() : '';
-        if (val && !lower.includes(val.toLowerCase())) parts.push(`${field}=${val}`);
+        if (val && !lower.includes(val.toLowerCase())) extras.push(`${field}=${val}`);
       }
-      return parts.join(' ').slice(0, 300);
+      const metadata = rec.metadata && typeof rec.metadata === 'object' ? (rec.metadata as Record<string, unknown>) : undefined;
+      const rawDetail = extractRawMetadataDetail(metadata?.raw);
+      if (rawDetail && !lower.includes(rawDetail.toLowerCase())) {
+        extras.push(rawDetail);
+      }
+      return formatBoundedErrorMessage(base, extras, 300);
     }
     try {
       return JSON.stringify(err).slice(0, 300);
@@ -460,6 +529,29 @@ export function upstreamErrorMessage(err: unknown, fallbackMessage?: unknown): s
     }
   }
   return String(err).slice(0, 300);
+}
+
+export function extractEnvelopeError(data: unknown): UpstreamErrorInfo | null {
+  if (Array.isArray(data)) {
+    for (const entry of data) {
+      const nested = extractEnvelopeError(entry);
+      if (nested) return nested;
+    }
+    return null;
+  }
+  if (!data || typeof data !== 'object') return null;
+  const rec = data as Record<string, unknown>;
+  if (!rec.error) return null;
+  const errObj = rec.error && typeof rec.error === 'object' ? (rec.error as Record<string, unknown>) : undefined;
+  const status =
+    parseHttpStatus(errObj?.code) ??
+    parseHttpStatus(errObj?.status) ??
+    parseHttpStatus(rec.status) ??
+    parseHttpStatus(rec.code);
+  return {
+    message: upstreamErrorMessage(rec.error, rec.message),
+    ...(status !== undefined ? { status } : {}),
+  };
 }
 
 function assignUniqueToolCallIds(
@@ -526,34 +618,29 @@ interface SseToolSlot {
   arguments: string;
 }
 
+function isCompleteJsonObject(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return Boolean(parsed) && typeof parsed === 'object' && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
 function extractNonSseJsonResult(data: unknown): CompletionResult {
-  if (data && typeof data === 'object') {
-    const rec = data as Record<string, unknown>;
-    if (rec.error) {
-      throw new ApiError(upstreamErrorMessage(rec.error, rec.message) || '副 API 返回错误');
-    }
+  const errInfo = extractEnvelopeError(data);
+  if (errInfo) {
+    throw new ApiError(errInfo.message || '副 API 返回错误', errInfo.status);
   }
   return extractCompletionResult(data);
 }
 
-/**
- * ST 的 generate 端点在 stream=true 时透传上游 SSE:每行 `data: {json}`,以 `data: [DONE]` 结束。
- */
-async function readSseResult(resp: Response): Promise<CompletionResult> {
-  const contentType = (resp.headers?.get?.('content-type') ?? '').toLowerCase();
-  if (contentType.includes('application/json')) {
-    const data = await resp.json().catch(() => null);
-    return data ? extractNonSseJsonResult(data) : { content: '', toolCalls: [] };
-  }
-  const reader = resp.body?.getReader();
-  if (!reader) {
-    const data = await resp.json().catch(() => null);
-    return data ? extractNonSseJsonResult(data) : { content: '', toolCalls: [] };
-  }
-  const decoder = new TextDecoder();
-  let buf = '';
+function createSseAccumulator() {
   let nonSseRaw = '';
   let sawSseData = false;
+  let pendingDataLines: string[] = [];
   let out = '';
   let fallbackContent = '';
   let finishReason: string | undefined;
@@ -570,116 +657,241 @@ async function readSseResult(resp: Response): Promise<CompletionResult> {
     return pos;
   };
 
-  const startsNewCallOnSlot = (existing: SseToolSlot, incomingId: string, incomingName: string): boolean => {
-    if (incomingId && existing.id && existing.id !== incomingId) return true;
-    if (incomingName && existing.name && existing.arguments.length > 0 && incomingName !== existing.name) {
-      return true;
+  const startsNewCallOnSlot = (
+    existing: SseToolSlot,
+    incomingId: string,
+    incomingName: string,
+    incomingArgsIsObject: boolean,
+    incomingArgsStr: string,
+  ): boolean => {
+    if (incomingId && existing.id) {
+      return existing.id !== incomingId;
+    }
+    const trimmedIn = incomingName.trim();
+    const trimmedEx = existing.name.trim();
+    if (trimmedIn && trimmedEx && existing.arguments.length > 0) {
+      if (trimmedIn !== trimmedEx) return true;
+      if (incomingArgsIsObject) return true;
+      if (incomingArgsStr.trimStart().startsWith('{') && isCompleteJsonObject(existing.arguments)) {
+        return true;
+      }
     }
     return false;
   };
 
+  const consumeJsonPayload = (payload: string): boolean => {
+    let json: unknown;
+    try {
+      json = JSON.parse(payload);
+    } catch {
+      return false;
+    }
+    const errInfo = extractEnvelopeError(json);
+    if (errInfo) throw new ApiError(errInfo.message || '副 API 返回错误', errInfo.status);
+
+    const rec = json && typeof json === 'object' && !Array.isArray(json) ? (json as Record<string, unknown>) : undefined;
+    const choices = Array.isArray(rec?.choices) ? rec.choices : [];
+    const choice = choices[0] && typeof choices[0] === 'object' ? (choices[0] as Record<string, unknown>) : undefined;
+    if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+      finishReason = choice.finish_reason;
+    }
+    const delta = choice?.delta && typeof choice.delta === 'object' ? (choice.delta as Record<string, unknown>) : undefined;
+    if (delta) {
+      const piece = textOf(delta.content);
+      if (piece) out += piece;
+    } else {
+      const textPiece = textOf(choice?.text);
+      if (textPiece) out += textPiece;
+    }
+    const msg = choice?.message && typeof choice.message === 'object' ? (choice.message as Record<string, unknown>) : undefined;
+    if (msg && 'content' in msg) {
+      const msgPiece = textOf(msg.content);
+      if (msgPiece) fallbackContent = msgPiece;
+    }
+
+    const deltaTools = delta?.tool_calls;
+    if (Array.isArray(deltaTools)) {
+      for (let arrIdx = 0; arrIdx < deltaTools.length; arrIdx++) {
+        const tc = deltaTools[arrIdx];
+        if (!tc || typeof tc !== 'object') continue;
+        const tcRec = tc as Record<string, unknown>;
+        const incomingId = typeof tcRec.id === 'string' ? tcRec.id.trim() : '';
+        const wireIndex =
+          typeof tcRec.index === 'number' && Number.isInteger(tcRec.index) && tcRec.index >= 0 ? tcRec.index : undefined;
+        const fn = tcRec.function && typeof tcRec.function === 'object'
+          ? (tcRec.function as Record<string, unknown>)
+          : undefined;
+        const incomingName = typeof fn?.name === 'string' ? fn.name.trim() : '';
+        const incomingArgsIsObject = Boolean(fn && fn.arguments !== undefined && fn.arguments !== null && typeof fn.arguments !== 'string');
+        const incomingArgsStr = typeof fn?.arguments === 'string' ? fn.arguments : '';
+
+        let slotPos: number;
+        if (wireIndex !== undefined) {
+          const existingPos = slotByIndex.get(wireIndex);
+          if (
+            existingPos !== undefined &&
+            !startsNewCallOnSlot(slots[existingPos], incomingId, incomingName, incomingArgsIsObject, incomingArgsStr)
+          ) {
+            slotPos = existingPos;
+          } else {
+            slotPos = allocSlot(wireIndex);
+            slotByIndex.set(wireIndex, slotPos);
+          }
+        } else {
+          const existingById = incomingId ? slotById.get(incomingId) : undefined;
+          const existingByArr = lastSlotByArrIdx.get(arrIdx);
+          if (existingById !== undefined) {
+            slotPos = startsNewCallOnSlot(
+              slots[existingById],
+              incomingId,
+              incomingName,
+              incomingArgsIsObject,
+              incomingArgsStr,
+            )
+              ? allocSlot(slots.length)
+              : existingById;
+          } else if (incomingId) {
+            slotPos = allocSlot(slots.length);
+          } else if (deltaTools.length === 1 && lastActiveSlot >= 0) {
+            slotPos = startsNewCallOnSlot(
+              slots[lastActiveSlot],
+              incomingId,
+              incomingName,
+              incomingArgsIsObject,
+              incomingArgsStr,
+            )
+              ? allocSlot(slots.length)
+              : lastActiveSlot;
+          } else if (existingByArr !== undefined) {
+            slotPos = startsNewCallOnSlot(
+              slots[existingByArr],
+              incomingId,
+              incomingName,
+              incomingArgsIsObject,
+              incomingArgsStr,
+            )
+              ? allocSlot(slots.length)
+              : existingByArr;
+          } else {
+            slotPos = allocSlot(arrIdx);
+          }
+        }
+
+        const slot = slots[slotPos];
+        if (incomingId) {
+          if (!slot.id) slot.id = incomingId;
+          slotById.set(incomingId, slotPos);
+        }
+        lastSlotByArrIdx.set(arrIdx, slotPos);
+        lastActiveSlot = slotPos;
+
+        if (fn) {
+          if (incomingName) {
+            if (!slot.name) slot.name = incomingName;
+            else if (incomingName !== slot.name) slot.name += incomingName;
+          }
+          if (typeof fn.arguments === 'string') {
+            slot.arguments += fn.arguments;
+          } else if (fn.arguments !== undefined && fn.arguments !== null) {
+            slot.arguments += JSON.stringify(fn.arguments);
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0) {
+      fallbackToolCalls = normalizeToolCalls(msg.tool_calls);
+    }
+    return true;
+  };
+
+  const flushPending = () => {
+    if (!pendingDataLines.length) return;
+    const joined = pendingDataLines.join('\n');
+    pendingDataLines = [];
+    consumeJsonPayload(joined);
+  };
+
   const processLine = (rawLine: string) => {
     const t = rawLine.trim();
-    if (!t) return;
+    if (!t) {
+      flushPending();
+      return;
+    }
     if (!t.startsWith('data:')) {
       if (!sawSseData && nonSseRaw.length < 1_000_000) nonSseRaw += `${t}\n`;
       return;
     }
     sawSseData = true;
     const payload = t.slice(5).trim();
-    if (payload === '[DONE]') return;
-    try {
-      const json = JSON.parse(payload);
-      if (json?.error) throw new ApiError(upstreamErrorMessage(json.error, json.message) || '副 API 返回错误');
-      const choice = json?.choices?.[0];
-      if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
-        finishReason = choice.finish_reason;
+    if (payload === '[DONE]') {
+      flushPending();
+      return;
+    }
+    if (pendingDataLines.length === 0) {
+      if (consumeJsonPayload(payload)) return;
+      if (payload.startsWith('{') || payload.startsWith('[')) {
+        pendingDataLines.push(payload);
       }
-      if (choice?.delta && typeof choice.delta === 'object') {
-        const piece = textOf(choice.delta.content);
-        if (piece) out += piece;
-      } else {
-        const textPiece = textOf(choice?.text);
-        if (textPiece) out += textPiece;
-      }
-      if (choice?.message && typeof choice.message === 'object' && 'content' in choice.message) {
-        const msgPiece = textOf(choice.message.content);
-        if (msgPiece) fallbackContent = msgPiece;
-      }
-
-      const deltaTools = choice?.delta?.tool_calls;
-      if (Array.isArray(deltaTools)) {
-        for (let arrIdx = 0; arrIdx < deltaTools.length; arrIdx++) {
-          const tc = deltaTools[arrIdx];
-          if (!tc || typeof tc !== 'object') continue;
-          const tcRec = tc as Record<string, unknown>;
-          const incomingId = typeof tcRec.id === 'string' ? tcRec.id.trim() : '';
-          const hasWireIndex =
-            typeof tcRec.index === 'number' && Number.isInteger(tcRec.index) && tcRec.index >= 0;
-          const fn = tcRec.function && typeof tcRec.function === 'object'
-            ? (tcRec.function as Record<string, unknown>)
-            : undefined;
-          const incomingName = typeof fn?.name === 'string' ? fn.name : '';
-
-          let slotPos: number;
-          if (hasWireIndex) {
-            const wireIndex = tcRec.index as number;
-            const existingPos = slotByIndex.get(wireIndex);
-            if (existingPos !== undefined && !startsNewCallOnSlot(slots[existingPos], incomingId, incomingName)) {
-              slotPos = existingPos;
-            } else {
-              slotPos = allocSlot(wireIndex);
-              slotByIndex.set(wireIndex, slotPos);
-            }
-          } else if (incomingId && slotById.has(incomingId)) {
-            const existingPos = slotById.get(incomingId)!;
-            slotPos = startsNewCallOnSlot(slots[existingPos], incomingId, incomingName)
-              ? allocSlot(slots.length)
-              : existingPos;
-          } else if (incomingId) {
-            slotPos = allocSlot(slots.length);
-          } else if (deltaTools.length === 1 && lastActiveSlot >= 0) {
-            slotPos = startsNewCallOnSlot(slots[lastActiveSlot], incomingId, incomingName)
-              ? allocSlot(slots.length)
-              : lastActiveSlot;
-          } else if (lastSlotByArrIdx.has(arrIdx)) {
-            const existingPos = lastSlotByArrIdx.get(arrIdx)!;
-            slotPos = startsNewCallOnSlot(slots[existingPos], incomingId, incomingName)
-              ? allocSlot(slots.length)
-              : existingPos;
-          } else {
-            slotPos = allocSlot(arrIdx);
-          }
-
-          const slot = slots[slotPos];
-          if (incomingId) {
-            if (!slot.id) slot.id = incomingId;
-            slotById.set(incomingId, slotPos);
-          }
-          lastSlotByArrIdx.set(arrIdx, slotPos);
-          lastActiveSlot = slotPos;
-
-          if (fn) {
-            if (incomingName) {
-              if (!slot.name) slot.name = incomingName;
-              else if (incomingName !== slot.name) slot.name += incomingName;
-            }
-            if (typeof fn.arguments === 'string') {
-              slot.arguments += fn.arguments;
-            } else if (fn.arguments !== undefined && fn.arguments !== null) {
-              slot.arguments += JSON.stringify(fn.arguments);
-            }
-          }
-        }
-      }
-
-      if (Array.isArray(choice?.message?.tool_calls) && choice.message.tool_calls.length > 0) {
-        fallbackToolCalls = normalizeToolCalls(choice.message.tool_calls);
-      }
-    } catch (e) {
-      if (e instanceof ApiError) throw e;
+      return;
+    }
+    pendingDataLines.push(payload);
+    if (consumeJsonPayload(pendingDataLines.join('\n'))) {
+      pendingDataLines = [];
     }
   };
+
+  const finalize = (): CompletionResult => {
+    flushPending();
+    const trimmedNonSse = nonSseRaw.trim();
+    if (!sawSseData && (trimmedNonSse.startsWith('{') || trimmedNonSse.startsWith('['))) {
+      try {
+        return extractNonSseJsonResult(JSON.parse(trimmedNonSse));
+      } catch (e) {
+        if (e instanceof ApiError) throw e;
+      }
+    }
+    const orderedEntries = slots
+      .slice()
+      .sort((a, b) => a.wireIndex - b.wireIndex || a.order - b.order)
+      .map(slot => ({ rawId: slot.id.trim(), name: slot.name.trim(), arguments: slot.arguments }))
+      .filter(slot => Boolean(slot.name));
+    const deltaToolCalls = assignUniqueToolCallIds(orderedEntries);
+    return {
+      content: (out || fallbackContent).trim(),
+      toolCalls: deltaToolCalls.length > 0 ? deltaToolCalls : fallbackToolCalls,
+      ...(finishReason ? { finishReason } : {}),
+    };
+  };
+
+  return { processLine, finalize };
+}
+
+/**
+ * ST 的 generate 端点在 stream=true 时透传上游 SSE:每行 `data: {json}`,以 `data: [DONE]` 结束。
+ */
+async function readSseResult(resp: Response): Promise<CompletionResult> {
+  const contentType = (resp.headers?.get?.('content-type') ?? '').toLowerCase();
+  if (contentType.includes('application/json') || !resp.body) {
+    const text = await resp.text().catch(() => '');
+    const trimmed = text.trim();
+    if (!trimmed) return { content: '', toolCalls: [] };
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return extractNonSseJsonResult(JSON.parse(trimmed));
+      } catch (e) {
+        if (e instanceof ApiError) throw e;
+      }
+    }
+    const acc = createSseAccumulator();
+    for (const line of text.split('\n')) acc.processLine(line);
+    return acc.finalize();
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  const acc = createSseAccumulator();
+  let buf = '';
 
   try {
     for (;;) {
@@ -688,37 +900,18 @@ async function readSseResult(resp: Response): Promise<CompletionResult> {
       buf += decoder.decode(value, { stream: true });
       const lines = buf.split('\n');
       buf = lines.pop() ?? '';
-      for (const line of lines) processLine(line);
+      for (const line of lines) acc.processLine(line);
     }
     buf += decoder.decode();
     if (buf.trim()) {
-      for (const line of buf.split('\n')) processLine(line);
+      for (const line of buf.split('\n')) acc.processLine(line);
     }
   } catch (e) {
     await reader.cancel().catch(() => {});
     throw e;
   }
 
-  if (!sawSseData && nonSseRaw.trim().startsWith('{')) {
-    try {
-      return extractNonSseJsonResult(JSON.parse(nonSseRaw));
-    } catch (e) {
-      if (e instanceof ApiError) throw e;
-    }
-  }
-
-  const orderedEntries = slots
-    .slice()
-    .sort((a, b) => a.wireIndex - b.wireIndex || a.order - b.order)
-    .map(slot => ({ rawId: slot.id.trim(), name: slot.name.trim(), arguments: slot.arguments }))
-    .filter(slot => Boolean(slot.name));
-  const deltaToolCalls = assignUniqueToolCallIds(orderedEntries);
-
-  return {
-    content: (out || fallbackContent).trim(),
-    toolCalls: deltaToolCalls.length > 0 ? deltaToolCalls : fallbackToolCalls,
-    ...(finishReason ? { finishReason } : {}),
-  };
+  return acc.finalize();
 }
 
 function extractCompletionResult(data: unknown): CompletionResult {

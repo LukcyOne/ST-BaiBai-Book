@@ -17,13 +17,13 @@ import type { STMessage } from '@/st/context';
 import { getContext } from '@/st/context';
 import {
   ApiError,
+  extractEnvelopeError,
   GENERATE_URL,
   isAmbiguousProxyProtocolError,
   isCapabilityUnsupported,
   isProtocolUnsupportedError,
   markCapabilityUnsupported,
   rewriteCapabilityScope,
-  upstreamErrorMessage,
   type TextChatMsg,
 } from '@/api/client';
 import { apiSettings, resolveVectorModel } from '@/api/settings';
@@ -286,14 +286,19 @@ export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult>
         console.warn(`[柏宝书] Query 重写端点不支持 ${tier} 协议,本次会话自动降级:`, err.message);
         continue;
       }
+      if (tier !== 'text' && isAmbiguousProxyProtocolError(err)) {
+        probedCaps.push(tier);
+        console.warn(`[柏宝书] Query 重写代理返回模糊错误,尝试降级验证 ${tier}:`, err.message);
+        continue;
+      }
       throw err;
     }
 
     const json = await resp.json();
     // ST 把上游报错包成 200 + { error }:上游 5xx/429 因此不再触发自动重试(超时/网络异常照旧重试)
-    if (json?.error) {
-      const errMsg = upstreamErrorMessage(json.error, json.message) || '未知错误';
-      const err = new ApiError(`Query 重写 API 错误:${errMsg}`);
+    const errInfo = extractEnvelopeError(json);
+    if (errInfo) {
+      const err = new ApiError(`Query 重写 API 错误:${errInfo.message || '未知错误'}`, errInfo.status);
       if (tier !== 'text' && isProtocolUnsupportedError(err, tier)) {
         markCapabilityUnsupported(baseUrl, ep.model, tier, capScope);
         console.warn(`[柏宝书] Query 重写端点不支持 ${tier} 协议,本次会话自动降级:`, err.message);
