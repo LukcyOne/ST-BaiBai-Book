@@ -608,17 +608,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
-/** 先直接 JSON.parse,避免合法 JSON 字符串值内的 ``` 或 </thinking> 被 extractJsonObject 误裁剪。 */
-export function parseJsonObjectRaw(raw: string): Record<string, unknown> | null {
-  if (!raw || typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  try {
-    const direct: unknown = JSON.parse(trimmed);
-    if (isPlainObject(direct)) return direct;
-  } catch {
-    /* 非纯 JSON 时回退容错提取 */
-  }
+function extractPlainObject(raw: string): Record<string, unknown> | null {
   const extracted = extractJsonObject<unknown>(raw);
   return isPlainObject(extracted) ? extracted : null;
 }
@@ -1636,11 +1626,12 @@ function concatOpt<T>(a?: T[], b?: T[], dedupeAcrossBase = false): T[] | undefin
   return out;
 }
 
-function mergeDeltaImpl(
+export function mergeSummaryDeltas(
   base: Partial<SummaryDelta>,
   patch: Partial<SummaryDelta>,
-  dedupeArrays: boolean,
+  opts: { dedupeArrays?: boolean } = {},
 ): Partial<SummaryDelta> {
+  const dedupeArrays = opts.dedupeArrays ?? false;
   const out: Partial<SummaryDelta> = { ...base };
 
   if (patch.summary !== undefined) out.summary = patch.summary;
@@ -1728,18 +1719,6 @@ function mergeDeltaImpl(
   }
 
   return out;
-}
-
-export function mergeSummaryDeltas(base: Partial<SummaryDelta>, patch: Partial<SummaryDelta>): Partial<SummaryDelta> {
-  return mergeDeltaImpl(base, patch, false);
-}
-
-/** 跨修复轮合并已通过的域增量:对数组桶与变量命令去重,防止模型重调已 ok:true 工具造成双倍累加。 */
-export function mergeAcrossRepairTurns(
-  base: Partial<SummaryDelta>,
-  patch: Partial<SummaryDelta>,
-): Partial<SummaryDelta> {
-  return mergeDeltaImpl(base, patch, true);
 }
 
 export function mergeRecordSummaryFields(
@@ -1978,7 +1957,7 @@ export function mergeAndValidateSummaryToolCalls(
 
   if (toolCalls.length === 0) {
     // 某些模型在带 tools 时仍直接把 JSON 写在正文里:允许回退解析正文 JSON,避免白白重发一轮。
-    const parsed = parseJsonObjectRaw(content);
+    const parsed = extractPlainObject(content);
     if (parsed) {
       const enriched = priorRecord
         ? {
@@ -2024,7 +2003,7 @@ export function mergeAndValidateSummaryToolCalls(
   for (const tc of toolCalls) {
     const rawName = tc.function.name;
     const rawArgs = tc.function.arguments ?? '';
-    const parsedArgs = rawArgs.trim() === '' ? {} : parseJsonObjectRaw(rawArgs);
+    const parsedArgs = rawArgs.trim() === '' ? {} : extractPlainObject(rawArgs);
     if (!parsedArgs) {
       allIssues.push({
         path: rawName,
@@ -2258,7 +2237,7 @@ export function parseQueryRewriteJson(
   raw: string,
   limits: { maxQueries?: number; maxIntentLen?: number; maxQueryLen?: number } = {},
 ): { intent: string; queries: string[] } | null {
-  const parsed = parseJsonObjectRaw(raw);
+  const parsed = extractPlainObject(raw);
   if (!parsed) return null;
   if (!Array.isArray(parsed.queries)) return null;
 

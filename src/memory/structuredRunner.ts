@@ -19,10 +19,9 @@ import {
   buildToolRepairMessages,
   JSON_MODE_DIRECTIVE,
   JSON_OBJECT_RESPONSE_FORMAT,
-  mergeAcrossRepairTurns,
   mergeAndValidateSummaryToolCalls,
   mergeRecordSummaryFields,
-  parseJsonObjectRaw,
+  mergeSummaryDeltas,
   RESUMMARY_RESPONSE_FORMAT,
   validateBatchFloors,
   validateResummary,
@@ -181,21 +180,21 @@ export async function runStructuredSummary(
           if (merged.kind === 'contentFallback') {
             if (merged.result.ok) {
               commitProbedCapabilities(channel, probedCaps);
-              const combined = mergeAcrossRepairTurns(accumulated, merged.result.value);
+              const combined = mergeSummaryDeltas(accumulated, merged.result.value, { dedupeArrays: true });
               return { ...combined, summary: combined.summary ?? merged.result.value.summary };
             }
-            const combinedPartial = mergeAcrossRepairTurns(accumulated, merged.fallbackPartial);
+            const combinedPartial = mergeSummaryDeltas(accumulated, merged.fallbackPartial, { dedupeArrays: true });
             if (combinedPartial.summary) {
               fallbackCandidate = combinedPartial;
             }
             lastIssues = merged.result.issues;
           } else {
-            accumulated = mergeAcrossRepairTurns(accumulated, merged.validatedDelta);
+            accumulated = mergeSummaryDeltas(accumulated, merged.validatedDelta, { dedupeArrays: true });
             if (Object.keys(merged.recordSummaryPartial).length > 0) {
               recordSummaryPartial = mergeRecordSummaryFields(recordSummaryPartial, merged.recordSummaryPartial);
             }
             if (recordSummaryPartial.summary) {
-              fallbackCandidate = mergeAcrossRepairTurns(accumulated, recordSummaryPartial);
+              fallbackCandidate = mergeSummaryDeltas(accumulated, recordSummaryPartial, { dedupeArrays: true });
             }
 
             const remainingRequired = summaryIncompleteIssues(accumulated, ctx);
@@ -285,7 +284,7 @@ export async function runStructuredSummary(
         lastRaw = raw;
         console.log('[柏宝书] 摘要原始返回(未清洗):\n', raw);
 
-        const parsed = tier === 'jsonObject' ? parseJsonObjectRaw(raw) : extractJsonObject<unknown>(raw);
+        const parsed = extractJsonObject<unknown>(raw);
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
           lastIssues = [
             {
@@ -403,7 +402,7 @@ async function runFixedShapeJson<T>(
         lastRaw = raw;
         console.log(`[柏宝书] ${spec.logLabel}原始返回(未清洗):\n`, raw);
 
-        const parsed = tier === 'text' ? extractJsonObject<unknown>(raw) : parseJsonObjectRaw(raw);
+        const parsed = extractJsonObject<unknown>(raw);
         const vr = parsed ? spec.validate(parsed) : null;
         if (vr?.ok) {
           commitProbedCapabilities(channel, probedCaps);

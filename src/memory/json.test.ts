@@ -25,6 +25,13 @@ describe('extractJsonObject with visible audit records', () => {
     expect(extractJsonObject(`<thinking>${record}</thinking>${JSON.stringify(batch)}`)).toEqual(batch);
   });
 
+  it('preserves triple backticks and </thinking> inside already-valid JSON string values', () => {
+    const payload = {
+      summary: '代码片段:\n```txt\nhello\n```\n并合上了</thinking>笔记。',
+    };
+    expect(extractJsonObject(JSON.stringify(payload))).toEqual(payload);
+  });
+
   it.each([
     `<thinking>${record}</thinking>`,
     `${record}</thinking>`,

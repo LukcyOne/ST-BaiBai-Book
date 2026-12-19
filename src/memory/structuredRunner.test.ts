@@ -697,7 +697,6 @@ describe('structuredRunner 与 engine 集成', () => {
 
     const fetchMock = vi
       .fn<typeof fetch>()
-      // 楼 1: tools 遭 ST 吞掉错误体返回 200 Bad Request -> 探测降级到 json_object 成功并缓存 tools 不支持
       .mockResolvedValueOnce(Response.json({ error: { message: 'Bad Request' }, quota_error: false }))
       .mockResolvedValueOnce(
         Response.json({
@@ -714,7 +713,6 @@ describe('structuredRunner 与 engine 集成', () => {
           ],
         }),
       )
-      // 楼 3: 直接命中 json_object,不再浪费 tools 请求
       .mockResolvedValueOnce(
         Response.json({
           choices: [

@@ -52,7 +52,6 @@ export async function fetchWithTimeoutRetry(
 
     try {
       const resp = await fetch(url, { ...init, signal: ctrl.signal });
-      // 5xx(排除 501 协议不支持)/ 429 且还有重试机会 → 重试;其余(含 4xx/501)交调用方处理
       if (((resp.status >= 500 && resp.status !== 501) || resp.status === 429) && attempt < maxAttempts - 1) {
         lastErr = new EmbedError(`${label} API ${resp.status}`);
       } else {
