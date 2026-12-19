@@ -1379,11 +1379,13 @@ describe('structuredRunner 与 engine 集成', () => {
     await summarizeFloor(2);
     expect(spy).toHaveBeenCalledTimes(3);
     expect(memory.plans[0]).toMatchObject({ status: 'resolved', outcome: 'done' });
+    spy.mockRestore();
 
     const chatDupId = [msg(true), msg(false)];
     useChat(chatDupId);
     const seenDupMsgs: client.ChatMsg[][] = [];
-    vi.spyOn(client, 'requestCompletionResult')
+    const dupSpy = vi
+      .spyOn(client, 'requestCompletionResult')
       .mockImplementationOnce(async (_ch, msgs) => {
         seenDupMsgs.push([...msgs]);
         return {
@@ -1414,6 +1416,7 @@ describe('structuredRunner 与 engine 集成', () => {
       .filter((m): m is Extract<client.ChatMsg, { role: 'assistant' }> => m.role === 'assistant' && Boolean(m.tool_calls?.length))
       .flatMap(m => m.tool_calls!.map(tc => tc.id));
     expect(new Set(assistantCallIds).size).toBe(assistantCallIds.length);
+    dupSpy.mockRestore();
 
     const chatSingleTrunc = [msg(true), msg(false)];
     useChat(chatSingleTrunc);

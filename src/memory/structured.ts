@@ -260,7 +260,7 @@ export function buildSummaryTools(opts: SummaryToolOptions): ToolDefinition[] {
           properties: {
             clear: { type: 'boolean', description: '为 true 时清空当前局势卡' },
             situation: { type: 'string', description: '当前局面一句话(非清空时必填)' },
-            participants: { type: 'array', items: { type: 'string' }, description: '当前在场参与者名单' },
+            participants: { type: 'array', items: { type: 'string' }, description: '当前在场参与者名单(非清空时必填)' },
             tension: { type: 'string', description: '明确且持续的互动张力(无则省略)' },
             pendingBeat: { type: 'string', description: '正文明确预告/已启动待结果的即将发生之事(无则省略)' },
           },
@@ -611,6 +611,25 @@ const TOOL_ALLOWED_KEYS: Record<SummaryToolName, ReadonlySet<string>> = {
   update_vars: new Set(['ops']),
 };
 
+const SUMMARY_DELTA_TOP_KEYS: ReadonlySet<string> = new Set([
+  'thinking',
+  'summary',
+  'time',
+  'timeStart',
+  'timeEnd',
+  'location',
+  'locationPath',
+  'sceneFocus',
+  'protagonist',
+  'items',
+  'scenes',
+  'npcs',
+  'plans',
+  'lifeDetails',
+  'knowledge',
+  'vars',
+]);
+
 const SCENE_FOCUS_KEYS: ReadonlySet<string> = new Set(['situation', 'participants', 'tension', 'pendingBeat']);
 const PROTAGONIST_KEYS: ReadonlySet<string> = new Set(['gender', 'age', 'identity', 'appearance', 'outfit', 'condition']);
 const ITEM_ENTRY_KEYS: ReadonlySet<string> = new Set(['name', 'qty', 'desc', 'carried', 'location']);
@@ -699,14 +718,11 @@ function validateSceneFocusField(raw: unknown, issues: ValidationIssue[]): Scene
     issues.push({ path: 'sceneFocus.situation', message: '必须是非空字符串' });
     return undefined;
   }
-  let participants: string[] = [];
-  if (raw.participants !== undefined && raw.participants !== null) {
-    if (!isStringArray(raw.participants)) {
-      issues.push({ path: 'sceneFocus.participants', message: '必须是字符串数组' });
-      return undefined;
-    }
-    participants = raw.participants.map(s => s.trim()).filter(Boolean);
+  if (!isStringArray(raw.participants)) {
+    issues.push({ path: 'sceneFocus.participants', message: '必须提供在场参与者名单字符串数组' });
+    return undefined;
   }
+  const participants = raw.participants.map(s => s.trim()).filter(Boolean);
   const out: SceneFocus = { situation, participants };
   if (raw.tension !== undefined && raw.tension !== null) {
     if (typeof raw.tension !== 'string') issues.push({ path: 'sceneFocus.tension', message: '必须是字符串' });
@@ -983,6 +999,16 @@ function validateScenesField(raw: unknown, issues: ValidationIssue[]): SummaryDe
   return Object.keys(out).length ? out : undefined;
 }
 
+const NPC_CLEARABLE_STRING_KEYS: ReadonlySet<string> = new Set([
+  'relation',
+  'title',
+  'desc',
+  'outfit',
+  'condition',
+  'location',
+  'affinityNote',
+]);
+
 const NPC_STRING_KEYS = [
   'gender',
   'age',
@@ -1034,7 +1060,10 @@ function validateNpcEntry(
     if (typeof val !== 'string') {
       issues.push({ path: `${prefix}.${key}`, message: '必须是字符串' });
     } else {
-      out[key] = val.trim();
+      const trimmed = val.trim();
+      if (trimmed || NPC_CLEARABLE_STRING_KEYS.has(key)) {
+        out[key] = trimmed;
+      }
     }
   }
   for (const key of ['important', 'follow'] as const) {
@@ -1119,7 +1148,7 @@ function validatePlansField(
   checkAllowedKeys(raw, TOOL_ALLOWED_KEYS.update_plans, 'plans', issues);
   const out: NonNullable<SummaryDelta['plans']> = {};
   const updatedKeys = new Set<string>(existing?.updateKeys);
-  const resolvedKeys = existing?.resolveKeys;
+  const resolvedKeys = new Set<string>(existing?.resolveKeys);
 
   if (raw.add !== undefined && raw.add !== null) {
     if (!Array.isArray(raw.add)) {
@@ -1190,8 +1219,12 @@ function validatePlansField(
           });
           return;
         }
-        if (resolvedKeys?.has(key)) {
+        if (resolvedKeys.has(key)) {
           issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼同时 update 和 resolve` });
+          return;
+        }
+        if (updatedKeys.has(key)) {
+          issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼重复 update` });
           return;
         }
         const item: PlanUpdateItem = { id: key };
@@ -1243,6 +1276,11 @@ function validatePlansField(
             issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼同时 update 和 resolve` });
             return;
           }
+          if (resolvedKeys.has(key)) {
+            issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼重复 resolve` });
+            return;
+          }
+          resolvedKeys.add(key);
           valid.push(key);
           return;
         }
@@ -1266,6 +1304,10 @@ function validatePlansField(
           issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼同时 update 和 resolve` });
           return;
         }
+        if (resolvedKeys.has(key)) {
+          issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼重复 resolve` });
+          return;
+        }
         let outcome: PlanOutcome | undefined;
         if (entry.outcome !== undefined && entry.outcome !== null) {
           if (entry.outcome !== 'done' && entry.outcome !== 'cancelled' && entry.outcome !== 'failed') {
@@ -1281,6 +1323,7 @@ function validatePlansField(
         const item: Exclude<PlanResolveItem, string> = { id: key };
         if (outcome) item.outcome = outcome;
         if (typeof entry.reason === 'string' && entry.reason.trim()) item.reason = entry.reason.trim();
+        resolvedKeys.add(key);
         valid.push(item);
       });
       if (valid.length) out.resolve = valid;
@@ -1574,7 +1617,13 @@ function validateVarsField(raw: unknown, issues: ValidationIssue[]): VarOp[] | u
       issues.push({ path: `${prefix}.path`, message: '必须是字符串(空串表示根)' });
       return;
     }
-    const vo: VarOp = { op, path: entry.path };
+    const trimmedPath = entry.path.trim();
+    const pathSegments = trimmedPath ? trimmedPath.split('.').filter(Boolean) : [];
+    if (trimmedPath !== '' && pathSegments.length === 0) {
+      issues.push({ path: `${prefix}.path`, message: '路径不能仅包含点号(根路径请使用空字符串 "")' });
+      return;
+    }
+    const vo: VarOp = { op, path: trimmedPath };
     if (entry.key !== undefined && entry.key !== null) {
       if (typeof entry.key === 'string') {
         const trimmed = entry.key.trim();
@@ -1586,8 +1635,15 @@ function validateVarsField(raw: unknown, issues: ValidationIssue[]): VarOp[] | u
         return;
       }
     }
+    if ((op === 'set' || op === 'add') && vo.key !== undefined) {
+      issues.push({
+        path: `${prefix}.key`,
+        message: `${op} 命令不支持 key 字段(请改用 assign,或将键写入 path)`,
+      });
+      return;
+    }
 
-    const isRoot = entry.path.trim() === '';
+    const isRoot = pathSegments.length === 0;
     if (op === 'set' || op === 'assign') {
       let resolvedValue: JsonValue | undefined;
       let hasValue = false;
@@ -1656,6 +1712,7 @@ export function validateSummaryDelta(
   }
   const issues: ValidationIssue[] = [];
   const partial: Partial<SummaryDelta> = {};
+  checkAllowedKeys(raw, SUMMARY_DELTA_TOP_KEYS, '$', issues);
 
   const summary = nonEmptyString(raw.summary);
   if (!summary) {
@@ -1907,7 +1964,7 @@ function collectPlanRefKeys(
   return keys;
 }
 
-function pickRecordSummaryFields(slice: Partial<SummaryDelta>): Partial<RecordSummaryFields> {
+export function pickRecordSummaryFields(slice: Partial<SummaryDelta>): Partial<RecordSummaryFields> {
   const out: Partial<RecordSummaryFields> = {};
   if (slice.summary !== undefined) out.summary = slice.summary;
   if (slice.timeStart !== undefined) out.timeStart = slice.timeStart;
@@ -1915,6 +1972,24 @@ function pickRecordSummaryFields(slice: Partial<SummaryDelta>): Partial<RecordSu
   if (slice.location !== undefined) out.location = slice.location;
   if (slice.locationPath !== undefined) out.locationPath = [...slice.locationPath];
   return out;
+}
+
+const TOOLS_CHECKED_IN_DISPATCHER: ReadonlySet<SummaryToolName> = new Set([
+  'record_summary',
+  'update_scene_focus',
+  'update_vars',
+]);
+
+function hasNonEmptySceneFocusPayload(args: Record<string, unknown>): boolean {
+  for (const key of ['situation', 'tension', 'pendingBeat'] as const) {
+    const val = args[key];
+    if (val === undefined || val === null) continue;
+    if (typeof val !== 'string' || val.trim().length > 0) return true;
+  }
+  const participants = args.participants;
+  if (participants === undefined || participants === null) return false;
+  if (!Array.isArray(participants)) return true;
+  return participants.some(p => typeof p !== 'string' || p.trim().length > 0);
 }
 
 function validateSingleToolCall(
@@ -1934,13 +2009,15 @@ function validateSingleToolCall(
     return { issues, slice };
   }
 
-  const allowed = TOOL_ALLOWED_KEYS[name];
-  const unknownKeys = Object.keys(args).filter(k => !allowed.has(k));
-  if (unknownKeys.length > 0) {
-    issues.push({
-      path: name,
-      message: `包含未定义参数 ${unknownKeys.join(', ')}(仅允许: ${[...allowed].join(', ')})`,
-    });
+  if (TOOLS_CHECKED_IN_DISPATCHER.has(name)) {
+    const allowed = TOOL_ALLOWED_KEYS[name];
+    const unknownKeys = Object.keys(args).filter(k => !allowed.has(k));
+    if (unknownKeys.length > 0) {
+      issues.push({
+        path: name,
+        message: `包含未定义参数 ${unknownKeys.join(', ')}(仅允许: ${[...allowed].join(', ')})`,
+      });
+    }
   }
 
   switch (name) {
@@ -2001,11 +2078,8 @@ function validateSingleToolCall(
         return { issues, slice };
       }
       if (args.clear === true) {
-        const hasFocusData = ['situation', 'participants', 'tension', 'pendingBeat'].some(
-          key => args[key] !== undefined && args[key] !== null,
-        );
-        if (hasFocusData) {
-          issues.push({ path: 'clear', message: 'clear:true 不能与局势字段同时提供' });
+        if (hasNonEmptySceneFocusPayload(args)) {
+          issues.push({ path: 'clear', message: 'clear:true 不能与非空局势字段同时提供' });
           return { issues, slice };
         }
         slice.sceneFocus = null;
@@ -2104,11 +2178,13 @@ export function mergeAndValidateSummaryToolCalls(
   ctx: SummaryValidationContext,
   opts: {
     requireSummary?: boolean;
+    allowZeroCallConfirm?: boolean;
     existingRecordSummary?: Partial<RecordSummaryFields>;
     existingPlans?: SummaryDelta['plans'];
   } = {},
 ): ToolMergeValidationOutput {
   const requireSummary = opts.requireSummary ?? true;
+  const allowZeroCallConfirm = opts.allowZeroCallConfirm ?? !requireSummary;
   const validToolCallIds = new Set<string>();
   const priorRecord = opts.existingRecordSummary;
 
@@ -2116,6 +2192,7 @@ export function mergeAndValidateSummaryToolCalls(
     // 某些模型在带 tools 时仍直接把 JSON 写在正文里:允许回退解析正文 JSON,避免白白重发一轮。
     const parsed = extractPlainObject(content);
     if (parsed) {
+      const hasOwnDeltaKey = Object.keys(parsed).some(k => k !== 'thinking' && SUMMARY_DELTA_TOP_KEYS.has(k));
       const enriched: Record<string, unknown> = { ...parsed };
       if (priorRecord) {
         const isBlank = (v: unknown) => v === undefined || v === null || (typeof v === 'string' && !v.trim());
@@ -2133,14 +2210,22 @@ export function mergeAndValidateSummaryToolCalls(
           enriched.locationPath = [...priorRecord.locationPath];
         }
       }
-      const result = validateSummaryDelta(enriched, ctx, { existingPlans: opts.existingPlans });
+      const rawResult = validateSummaryDelta(enriched, ctx, { existingPlans: opts.existingPlans });
+      const result: ValidationResult<ValidatedSummaryDelta> =
+        priorRecord && !hasOwnDeltaKey && rawResult.ok
+          ? {
+              ok: false,
+              issues: [{ path: '$', message: '修复轮正文 JSON 未包含任何有效的摘要或域更新字段' }],
+              partial: rawResult.value,
+            }
+          : rawResult;
       return {
         kind: 'contentFallback',
         result,
         fallbackPartial: result.ok ? result.value : (result.partial ?? {}),
       };
     }
-    if (!requireSummary) {
+    if (!requireSummary && allowZeroCallConfirm) {
       return {
         kind: 'toolCalls',
         ok: true,
@@ -2156,7 +2241,9 @@ export function mergeAndValidateSummaryToolCalls(
       issues: [
         {
           path: 'tools',
-          message: '未调用 record_summary 工具,且正文未包含有效 JSON',
+          message: requireSummary
+            ? '未调用 record_summary 工具,且正文未包含有效 JSON'
+            : '未调用所需修复工具,且正文未包含有效 JSON',
         },
       ],
       validToolCallIds,
@@ -2285,12 +2372,16 @@ export function buildToolRepairMessages(
     ? '上一轮工具调用存在以下校验错误,请仅重新调用失败或缺失的工具来修复(不要重复调用已返回 ok:true 的工具):'
     : '上一轮工具调用存在以下校验错误,请仅重新调用失败的工具来修复(不要重复调用已返回 ok:true 的工具;若该域实际无变化则无需调用任何工具,直接简短确认即可):';
   const lines: string[] = [hint];
-  for (const issue of issues.slice(0, 12)) {
+  const prioritized = [
+    ...issues.filter(i => !i.toolCallId),
+    ...issues.filter(i => Boolean(i.toolCallId)),
+  ];
+  for (const issue of prioritized.slice(0, 12)) {
     const scope = issue.toolName ? `[${issue.toolName}] ` : '';
     lines.push(`- ${scope}${issue.path}: ${issue.message}`);
   }
-  if (issues.length > 12) {
-    lines.push(`(另有 ${issues.length - 12} 条同类错误)`);
+  if (prioritized.length > 12) {
+    lines.push(`(另有 ${prioritized.length - 12} 条同类错误)`);
   }
   out.push({ role: 'user', content: lines.join('\n') });
   return out;
