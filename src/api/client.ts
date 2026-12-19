@@ -198,9 +198,7 @@ function unwrapAmbiguousErrorTail(raw: string): string {
     try {
       const info = extractEnvelopeError(JSON.parse(tail));
       if (info?.message) tail = info.message.trim();
-    } catch {
-      // non-JSON tail
-    }
+    } catch {}
   }
   return tail;
 }
@@ -482,9 +480,7 @@ function extractRawMetadataDetail(raw: unknown): string {
     try {
       const nested = extractEnvelopeError(JSON.parse(trimmed));
       if (nested?.message) return nested.message;
-    } catch {
-      // fall through to raw string
-    }
+    } catch {}
   }
   return trimmed;
 }
