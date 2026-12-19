@@ -18,9 +18,11 @@ import { getContext } from '@/st/context';
 import {
   ApiError,
   GENERATE_URL,
+  isAmbiguousProxyProtocolError,
   isCapabilityUnsupported,
   isProtocolUnsupportedError,
   markCapabilityUnsupported,
+  upstreamErrorMessage,
 } from '@/api/client';
 import { apiSettings, resolveVectorModel } from '@/api/settings';
 import { deriveMemory, leafValid } from '../apply';
@@ -242,6 +244,7 @@ export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult>
   const baseMessages = buildMessages(chat);
   const tiers: Array<'jsonSchema' | 'jsonObject' | 'text'> =
     apiSettings.structuredOutputMode !== 'off' ? ['jsonSchema', 'jsonObject', 'text'] : ['text'];
+  const probedCaps: Array<'jsonSchema' | 'jsonObject'> = [];
 
   for (const tier of tiers) {
     if (tier !== 'text' && isCapabilityUnsupported(baseUrl, ep.model, tier)) continue;
@@ -290,7 +293,7 @@ export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult>
 
     if (!resp.ok) {
       const t = await resp.text().catch(() => '');
-      const err = new ApiError(`Query 重写 API ${resp.status}: ${t.slice(0, 200)}`, resp.status);
+      const err = new ApiError(`Query 重写 API ${resp.status}: ${t.slice(0, 300)}`, resp.status);
       if (tier !== 'text' && isProtocolUnsupportedError(err, tier)) {
         markCapabilityUnsupported(baseUrl, ep.model, tier);
         console.warn(`[柏宝书] Query 重写端点不支持 ${tier} 协议,本次会话自动降级:`, err.message);
@@ -302,16 +305,16 @@ export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult>
     const json = await resp.json();
     // ST 把上游报错包成 200 + { error }:上游 5xx/429 因此不再触发自动重试(超时/网络异常照旧重试)
     if (json?.error) {
-      const errMsg =
-        typeof json.error === 'string'
-          ? json.error
-          : typeof json.error?.message === 'string'
-            ? json.error.message
-            : '未知错误';
+      const errMsg = upstreamErrorMessage(json.error) || '未知错误';
       const err = new ApiError(`Query 重写 API 错误:${errMsg}`);
       if (tier !== 'text' && isProtocolUnsupportedError(err, tier)) {
         markCapabilityUnsupported(baseUrl, ep.model, tier);
         console.warn(`[柏宝书] Query 重写端点不支持 ${tier} 协议,本次会话自动降级:`, err.message);
+        continue;
+      }
+      if (tier !== 'text' && isAmbiguousProxyProtocolError(err)) {
+        probedCaps.push(tier);
+        console.warn(`[柏宝书] Query 重写代理返回模糊错误,尝试降级验证 ${tier}:`, err.message);
         continue;
       }
       throw err;
@@ -323,6 +326,7 @@ export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult>
 
     const parsed = parseResponse(raw);
     if (!parsed.queries.length) throw new Error('Query 重写未解析出任何检索 query');
+    for (const cap of probedCaps) markCapabilityUnsupported(baseUrl, ep.model, cap);
     return parsed;
   }
 

@@ -121,19 +121,23 @@ export function resetCapabilityCache(): void {
 
 const PROTOCOL_REJECT_STATUSES = new Set([400, 404, 422, 501]);
 const NON_PROTOCOL_ERROR_RE =
-  /超时|timed?\s*out|aborted|unauthorized|invalid[\s_-]*api[\s_-]*key|rate\s*limit|too\s+many\s+requests|insufficient[\s_-]*(quota|balance|credit)|context\s*length|maximum\s+context|返回空内容/i;
+  /超时|timed?\s*out|aborted|unauthorized|authentication\s+failed|auth[\s_-]*failed|invalid[\s_-]*(?:api[\s_-]*key|token)|incorrect[\s_-]*api[\s_-]*key|permission\s+denied|rate\s*limit|too\s+many\s+requests|insufficient[\s_-]*(quota|balance|credit)|context\s*length|maximum\s+context|返回空内容/i;
 const REJECTION_CUE_RE =
   /not\s+support|unsupported|does\s+not\s+support|doesn'?t\s+support|invalid|unknown|unrecognized|unexpected|disallowed|forbidden|extra_forbidden|not\s+allowed|not\s+permitted|must\s+be|only\s+support|not\s+available|not\s+implemented|不支持|不允许|无效|未启用/i;
 const GENERIC_UNKNOWN_PARAM_RE =
   /\b(unsupported\s+parameter|extra_forbidden|unknown\s+field|unrecognized\s+request\s+argument|extra\s+inputs\s+are\s+not\s+permitted)\b/i;
 const UNRELATED_PARAM_RE =
-  /\b(temperature|max_tokens|presence_penalty|frequency_penalty|reasoning_effort|top_p|top_k|model|messages)\b/i;
+  /\b(temperature|max_tokens|presence_penalty|frequency_penalty|reasoning_effort|enable_thinking|top_p|top_k|model|messages)\b/i;
 
 const CAPABILITY_KEYWORD_RE: Record<EndpointCapabilityKey, RegExp> = {
-  tools: /\b(tools|tool_choice|parallel_tool_calls|function_call|function\s+call(?:ing)?|tool\s+use|tool\s+call(?:ing)?)\b|工具调用|函数调用/i,
+  tools:
+    /\b(tools|tool_choice|parallel_tool_calls|function_call|function\s+call(?:ing)?|function_declarations|tool\s+use|tool\s+call(?:ing)?)\b|invalid\s+schema\s+for\s+function|工具调用|函数调用/i,
   jsonSchema: /\b(json_schema|response_format|structured\s+output(?:s)?)\b|结构化输出/i,
   jsonObject: /\b(json_object|response_format|structured\s+output(?:s)?)\b|结构化输出/i,
 };
+
+const AMBIGUOUS_PROXY_STATUS_TEXT_RE =
+  /^(?:[^:：\n]+[:：]\s*)?(?:bad\s+request|unprocessable\s+(?:entity|content)|not\s+implemented|unknown\s+error\s+occurred)$/i;
 
 /**
  * 判断异常是否属于端点明确拒绝某项结构化协议(tools / json_schema / json_object)。
@@ -148,12 +152,22 @@ export function isProtocolUnsupportedError(err: unknown, cap: EndpointCapability
   if (!msg || NON_PROTOCOL_ERROR_RE.test(msg)) return false;
 
   if (CAPABILITY_KEYWORD_RE[cap].test(msg)) {
-    return status !== undefined || REJECTION_CUE_RE.test(msg);
+    return status === 501 || REJECTION_CUE_RE.test(msg);
   }
   if (status !== undefined && GENERIC_UNKNOWN_PARAM_RE.test(msg) && !UNRELATED_PARAM_RE.test(msg)) {
     return true;
   }
   return false;
+}
+
+/**
+ * ST 非流式 /generate 遇到上游错误时会吞掉原始响应体,仅以 HTTP 200 返回 statusText。
+ * 识别 400/422/501/空 statusText 对应的模糊错误,供调用方探测降级并在低档成功后才缓存能力。
+ */
+export function isAmbiguousProxyProtocolError(err: unknown): boolean {
+  if (!(err instanceof ApiError) || err.status !== undefined) return false;
+  const msg = (err.message || '').trim();
+  return Boolean(msg) && AMBIGUOUS_PROXY_STATUS_TEXT_RE.test(msg);
 }
 
 export interface RequestOptions {
@@ -255,12 +269,13 @@ export function buildRequestBody(
   stream: boolean,
   protocol?: CompletionProtocolOptions,
 ): Record<string, unknown> {
-  const effort = channel.reasoningEffort?.trim() ?? '';
-  const hasTools = Boolean(protocol?.tools?.length);
-  const hasResponseFormat = Boolean(protocol?.responseFormat);
+  const excludedKeys = (channel.excludeParams ?? []).map(p => p.trim()).filter(Boolean);
+  const excludedSet = new Set(excludedKeys);
+  const effort = excludedSet.has('reasoning_effort') ? '' : (channel.reasoningEffort?.trim() ?? '');
+  const hasTools = Boolean(protocol?.tools?.length) && !excludedSet.has('tools');
+  const hasResponseFormat = Boolean(protocol?.responseFormat) && !excludedSet.has('response_format');
   const useCustom = Boolean(effort) || hasTools || hasResponseFormat;
   const topToolChoice: ToolChoice = hasTools ? (protocol?.toolChoice ?? 'auto') : 'none';
-  const excludedKeys = (channel.excludeParams ?? []).map(p => p.trim()).filter(Boolean);
 
   const common = {
     model: channel.model,
@@ -286,7 +301,7 @@ export function buildRequestBody(
         extraBody.parallel_tool_calls = protocol.parallelToolCalls;
       }
     }
-    if (protocol?.responseFormat) {
+    if (hasResponseFormat && protocol?.responseFormat) {
       extraBody.response_format = protocol.responseFormat;
     }
     for (const key of excludedKeys) delete extraBody[key];
@@ -367,7 +382,7 @@ async function requestCompletionResultAtUrl(
   });
 }
 
-function upstreamErrorMessage(err: unknown): string {
+export function upstreamErrorMessage(err: unknown): string {
   if (!err) return '';
   if (typeof err === 'string') return err.slice(0, 300);
   if (typeof err === 'object') {
@@ -382,9 +397,41 @@ function upstreamErrorMessage(err: unknown): string {
   return String(err).slice(0, 300);
 }
 
+function assignUniqueToolCallIds(
+  entries: Array<{ rawId: string; name: string; arguments: string }>,
+): ToolCall[] {
+  const used = new Set<string>();
+  for (const e of entries) {
+    if (e.rawId) used.add(e.rawId);
+  }
+  let seq = 0;
+  const nextFallbackId = (): string => {
+    while (used.has(`call_${seq}`)) seq += 1;
+    const id = `call_${seq}`;
+    seq += 1;
+    used.add(id);
+    return id;
+  };
+  const claimed = new Set<string>();
+  return entries.map(e => {
+    let id: string;
+    if (e.rawId && !claimed.has(e.rawId)) {
+      id = e.rawId;
+      claimed.add(id);
+    } else {
+      id = nextFallbackId();
+    }
+    return {
+      id,
+      type: 'function',
+      function: { name: e.name, arguments: e.arguments },
+    };
+  });
+}
+
 function normalizeToolCalls(raw: unknown): ToolCall[] {
   if (!Array.isArray(raw)) return [];
-  const out: ToolCall[] = [];
+  const entries: Array<{ rawId: string; name: string; arguments: string }> = [];
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
@@ -401,13 +448,17 @@ function normalizeToolCalls(raw: unknown): ToolCall[] {
           ? JSON.stringify(rawArgs)
           : '{}';
     const rawId = typeof rec.id === 'string' ? rec.id.trim() : '';
-    out.push({
-      id: rawId || `call_${out.length}`,
-      type: 'function',
-      function: { name, arguments: args },
-    });
+    entries.push({ rawId, name, arguments: args });
   }
-  return out;
+  return assignUniqueToolCallIds(entries);
+}
+
+interface SseToolSlot {
+  wireIndex: number;
+  order: number;
+  id: string;
+  name: string;
+  arguments: string;
 }
 
 /**
@@ -424,8 +475,18 @@ async function readSseResult(resp: Response): Promise<CompletionResult> {
   let buf = '';
   let out = '';
   let finishReason: string | undefined;
-  const toolMap = new Map<number, { id: string; name: string; arguments: string }>();
+  const slots: SseToolSlot[] = [];
+  const slotByIndex = new Map<number, number>();
+  const slotById = new Map<string, number>();
+  const lastSlotByArrIdx = new Map<number, number>();
+  let lastActiveSlot = -1;
   let fallbackToolCalls: ToolCall[] = [];
+
+  const allocSlot = (wireIndex: number): number => {
+    const pos = slots.length;
+    slots.push({ wireIndex, order: pos, id: '', name: '', arguments: '' });
+    return pos;
+  };
 
   const processLine = (rawLine: string) => {
     const t = rawLine.trim();
@@ -440,7 +501,11 @@ async function readSseResult(resp: Response): Promise<CompletionResult> {
         finishReason = choice.finish_reason;
       }
       const deltaPiece =
-        textOf(choice?.delta?.content) || textOf(choice?.message?.content) || textOf(choice?.text);
+        choice?.delta && typeof choice.delta === 'object' && 'content' in choice.delta
+          ? textOf(choice.delta.content)
+          : choice?.message && typeof choice.message === 'object' && 'content' in choice.message
+            ? textOf(choice.message.content)
+            : textOf(choice?.text);
       if (deltaPiece) out += deltaPiece;
 
       const deltaTools = choice?.delta?.tool_calls;
@@ -449,24 +514,47 @@ async function readSseResult(resp: Response): Promise<CompletionResult> {
           const tc = deltaTools[arrIdx];
           if (!tc || typeof tc !== 'object') continue;
           const tcRec = tc as Record<string, unknown>;
-          const incomingId = typeof tcRec.id === 'string' ? tcRec.id : '';
-          let idx: number;
-          if (typeof tcRec.index === 'number' && Number.isInteger(tcRec.index) && tcRec.index >= 0) {
-            idx = tcRec.index;
+          const incomingId = typeof tcRec.id === 'string' ? tcRec.id.trim() : '';
+          const hasWireIndex =
+            typeof tcRec.index === 'number' && Number.isInteger(tcRec.index) && tcRec.index >= 0;
+
+          let slotPos: number;
+          if (incomingId && slotById.has(incomingId)) {
+            slotPos = slotById.get(incomingId)!;
+          } else if (hasWireIndex) {
+            const wireIndex = tcRec.index as number;
+            const existingPos = slotByIndex.get(wireIndex);
+            if (existingPos !== undefined) {
+              const existing = slots[existingPos];
+              // 部分兼容代理对同一轮多个工具调用复用 index:0 但带不同 id:按新槽拆开,不拼接旧调用
+              if (incomingId && existing.id && existing.id !== incomingId) {
+                slotPos = allocSlot(wireIndex);
+                slotByIndex.set(wireIndex, slotPos);
+              } else {
+                slotPos = existingPos;
+              }
+            } else {
+              slotPos = allocSlot(wireIndex);
+              slotByIndex.set(wireIndex, slotPos);
+            }
+          } else if (incomingId) {
+            slotPos = allocSlot(slots.length);
+          } else if (deltaTools.length === 1 && lastActiveSlot >= 0) {
+            slotPos = lastActiveSlot;
+          } else if (lastSlotByArrIdx.has(arrIdx)) {
+            slotPos = lastSlotByArrIdx.get(arrIdx)!;
           } else {
-            const existing = toolMap.get(arrIdx);
-            // 某些非标代理省略 index 且分块发多个工具调用:新 id 不匹配既有槽位时开新槽
-            idx = existing && incomingId && existing.id && existing.id !== incomingId ? toolMap.size : arrIdx;
+            slotPos = allocSlot(arrIdx);
           }
-          let slot = toolMap.get(idx);
-          if (!slot) {
-            slot = { id: '', name: '', arguments: '' };
-            toolMap.set(idx, slot);
-          }
+
+          const slot = slots[slotPos];
           if (incomingId) {
             if (!slot.id) slot.id = incomingId;
-            else if (incomingId !== slot.id) slot.id += incomingId;
+            slotById.set(incomingId, slotPos);
           }
+          lastSlotByArrIdx.set(arrIdx, slotPos);
+          lastActiveSlot = slotPos;
+
           const fn = tcRec.function;
           if (fn && typeof fn === 'object') {
             const fnRec = fn as Record<string, unknown>;
@@ -506,18 +594,12 @@ async function readSseResult(resp: Response): Promise<CompletionResult> {
     for (const line of buf.split('\n')) processLine(line);
   }
 
-  const deltaToolCalls: ToolCall[] = [];
-  const sortedIndices = [...toolMap.keys()].sort((a, b) => a - b);
-  for (const idx of sortedIndices) {
-    const slot = toolMap.get(idx)!;
-    const name = slot.name.trim();
-    if (!name) continue;
-    deltaToolCalls.push({
-      id: slot.id.trim() || `call_${deltaToolCalls.length}`,
-      type: 'function',
-      function: { name, arguments: slot.arguments },
-    });
-  }
+  const orderedEntries = slots
+    .slice()
+    .sort((a, b) => a.wireIndex - b.wireIndex || a.order - b.order)
+    .map(slot => ({ rawId: slot.id.trim(), name: slot.name.trim(), arguments: slot.arguments }))
+    .filter(slot => Boolean(slot.name));
+  const deltaToolCalls = assignUniqueToolCallIds(orderedEntries);
 
   return {
     content: out.trim(),
