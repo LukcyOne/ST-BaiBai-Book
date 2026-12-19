@@ -22,7 +22,9 @@ import {
   isCapabilityUnsupported,
   isProtocolUnsupportedError,
   markCapabilityUnsupported,
+  rewriteCapabilityScope,
   upstreamErrorMessage,
+  type TextChatMsg,
 } from '@/api/client';
 import { apiSettings, resolveVectorModel } from '@/api/settings';
 import { deriveMemory, leafValid } from '../apply';
@@ -54,10 +56,10 @@ export interface RewriteResult {
   queries: string[];
 }
 
-interface ChatMsg {
-  role: 'system' | 'user' | 'assistant';
-  content: string;
-}
+const QUERY_REWRITE_JSON_TAIL = QUERY_REWRITE_TAIL.replace(
+  /\n-\s*严格按格式输出[^\n]*$/,
+  `\n${QUERY_REWRITE_JSON_DIRECTIVE}`,
+);
 
 /** 把楼层正文清洗成可读文本,与喂摘要模型同口径(cleanBody:裁正文段 + 整块删噪声标签 + 时间转文本)。 */
 function cleanFloor(m: STMessage): string {
@@ -109,7 +111,7 @@ function findSnapshotCut(chat: STMessage[], windowStart: number): number {
  *  - 状态快照不独立成 system,而是**拼进对话消息正文**(放在 cut 点前一条之后、洞楼之前),
  *    保持中间无 system,从而兼容「system 只能在开头」的渠道。
  */
-function buildMessages(chat: STMessage[]): ChatMsg[] {
+function buildMessages(chat: STMessage[]): TextChatMsg[] {
   const windowStart = resolveKeepStart(chat);
   const cut = findSnapshotCut(chat, windowStart);
 
@@ -120,7 +122,7 @@ function buildMessages(chat: STMessage[]): ChatMsg[] {
   const body = history ? `${QUERY_REWRITE_SYSTEM}\n\n[历史剧情摘要]\n${history}` : QUERY_REWRITE_SYSTEM;
   const jb = apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
   const systemContent = `${jb}\n\n${body}`;
-  const messages: ChatMsg[] = [{ role: 'system', content: systemContent }];
+  const messages: TextChatMsg[] = [{ role: 'system', content: systemContent }];
 
   // 平铺窗口对话(纯 user/assistant),记录原 msgIndex 以定位快照插入点
   const convo: Array<{ role: 'user' | 'assistant'; content: string; index: number }> = [];
@@ -228,6 +230,7 @@ export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult>
   if (!ep.model) throw new Error('Query 重写模型未配置');
   const baseUrl = chatBaseUrl(ep.url);
   if (!baseUrl) throw new Error('Query 重写地址未配置');
+  const capScope = rewriteCapabilityScope(ep.key);
 
   const ctx = getContext();
   const chat = ctx?.chat ?? [];
@@ -239,16 +242,14 @@ export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult>
   const probedCaps: Array<'jsonSchema' | 'jsonObject'> = [];
 
   for (const tier of tiers) {
-    if (tier !== 'text' && isCapabilityUnsupported(baseUrl, ep.model, tier)) continue;
+    if (tier !== 'text' && isCapabilityUnsupported(baseUrl, ep.model, tier, capScope)) continue;
 
-    // 保持「开头唯一 system + 末尾 user」布局:JSON 约束拼到末尾 user 消息,兼容拒绝中间 system 的向量端点。
-    const reqMessages: ChatMsg[] =
+    // 保持「开头唯一 system + 末尾 user」布局:JSON 档位替换末尾纯文本格式要求,避免与 JSON 约束互斥。
+    const reqMessages: TextChatMsg[] =
       tier === 'text'
         ? baseMessages
         : baseMessages.map((msg, idx) =>
-            idx === baseMessages.length - 1
-              ? { ...msg, content: `${msg.content}\n\n${QUERY_REWRITE_JSON_DIRECTIVE}` }
-              : msg,
+            idx === baseMessages.length - 1 ? { role: 'user', content: QUERY_REWRITE_JSON_TAIL } : msg,
           );
 
     const extraBody: Record<string, unknown> = { enable_thinking: false };
@@ -287,7 +288,7 @@ export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult>
       const t = await resp.text().catch(() => '');
       const err = new ApiError(`Query 重写 API ${resp.status}: ${t.slice(0, 300)}`, resp.status);
       if (tier !== 'text' && isProtocolUnsupportedError(err, tier)) {
-        markCapabilityUnsupported(baseUrl, ep.model, tier);
+        markCapabilityUnsupported(baseUrl, ep.model, tier, capScope);
         console.warn(`[柏宝书] Query 重写端点不支持 ${tier} 协议,本次会话自动降级:`, err.message);
         continue;
       }
@@ -297,10 +298,10 @@ export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult>
     const json = await resp.json();
     // ST 把上游报错包成 200 + { error }:上游 5xx/429 因此不再触发自动重试(超时/网络异常照旧重试)
     if (json?.error) {
-      const errMsg = upstreamErrorMessage(json.error) || '未知错误';
+      const errMsg = upstreamErrorMessage(json.error, json.message) || '未知错误';
       const err = new ApiError(`Query 重写 API 错误:${errMsg}`);
       if (tier !== 'text' && isProtocolUnsupportedError(err, tier)) {
-        markCapabilityUnsupported(baseUrl, ep.model, tier);
+        markCapabilityUnsupported(baseUrl, ep.model, tier, capScope);
         console.warn(`[柏宝书] Query 重写端点不支持 ${tier} 协议,本次会话自动降级:`, err.message);
         continue;
       }
@@ -318,7 +319,7 @@ export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult>
 
     const parsed = parseResponse(raw);
     if (!parsed.queries.length) throw new Error('Query 重写未解析出任何检索 query');
-    for (const cap of probedCaps) markCapabilityUnsupported(baseUrl, ep.model, cap);
+    for (const cap of probedCaps) markCapabilityUnsupported(baseUrl, ep.model, cap, capScope);
     return parsed;
   }
 

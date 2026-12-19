@@ -371,9 +371,17 @@ export function buildSummaryTools(opts: SummaryToolOptions): ToolDefinition[] {
                   node: { type: 'array', items: { type: 'string' }, description: '节点当前完整路径' },
                   newPath: { type: 'array', items: { type: 'string' }, description: '迁移后的新完整路径' },
                   descs: {
-                    type: 'object',
-                    additionalProperties: { type: 'string' },
-                    description: '新路径上补充描述的层级映射(地名 -> 描述)',
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        name: { type: 'string', description: '新路径上该层级的地名' },
+                        desc: { type: 'string', description: '该层级的客观简述' },
+                      },
+                      required: ['name', 'desc'],
+                      additionalProperties: false,
+                    },
+                    description: '新路径上需补充描述的层级列表(可省)',
                   },
                 },
                 required: ['node', 'newPath'],
@@ -568,12 +576,11 @@ export function buildSummaryTools(opts: SummaryToolOptions): ToolDefinition[] {
                       { type: 'string' },
                       { type: 'number' },
                       { type: 'boolean' },
-                      { type: 'object' },
                       { type: 'null' },
                     ],
-                    description: 'set/assign 写入的 JSON 值(数组或复杂嵌套对象请用 valueJson)',
+                    description: 'set/assign 写入的标量 JSON 值(对象或数组请用 valueJson)',
                   },
-                  valueJson: { type: 'string', description: '若不便直接传嵌套对象或数组,可用合法 JSON 字符串提供 value' },
+                  valueJson: { type: 'string', description: '若写入对象或数组,用合法 JSON 字符串提供 value' },
                   delta: { type: 'number', description: 'add 命令的数值增量(负数表示减)' },
                 },
                 required: ['op', 'path'],
@@ -603,6 +610,36 @@ const TOOL_ALLOWED_KEYS: Record<SummaryToolName, ReadonlySet<string>> = {
   update_knowledge: new Set(['add', 'update', 'remove']),
   update_vars: new Set(['ops']),
 };
+
+const SCENE_FOCUS_KEYS: ReadonlySet<string> = new Set(['situation', 'participants', 'tension', 'pendingBeat']);
+const PROTAGONIST_KEYS: ReadonlySet<string> = new Set(['gender', 'age', 'identity', 'appearance', 'outfit', 'condition']);
+const ITEM_ENTRY_KEYS: ReadonlySet<string> = new Set(['name', 'qty', 'desc', 'carried', 'location']);
+const SCENE_ADD_UPDATE_KEYS: ReadonlySet<string> = new Set(['path', 'desc']);
+const SCENE_REPARENT_KEYS: ReadonlySet<string> = new Set(['node', 'newPath', 'descs']);
+const SCENE_REPARENT_DESC_KEYS: ReadonlySet<string> = new Set(['name', 'desc']);
+const PLAN_ADD_KEYS: ReadonlySet<string> = new Set(['kind', 'content', 'createdTime', 'targetTime']);
+const PLAN_UPDATE_KEYS: ReadonlySet<string> = new Set(['id', 'content', 'targetTime']);
+const PLAN_RESOLVE_KEYS: ReadonlySet<string> = new Set(['id', 'outcome', 'reason']);
+const LIFE_DETAIL_ADD_KEYS: ReadonlySet<string> = new Set(['subject', 'text', 'topics', 'anchors', 'until']);
+const LIFE_DETAIL_UPDATE_KEYS: ReadonlySet<string> = new Set(['id', 'subject', 'text', 'topics', 'anchors', 'until']);
+const KNOWLEDGE_ADD_KEYS: ReadonlySet<string> = new Set(['who', 'subject', 'name', 'text']);
+const KNOWLEDGE_UPDATE_KEYS: ReadonlySet<string> = new Set(['id', 'text']);
+const VAR_OP_KEYS: ReadonlySet<string> = new Set(['op', 'path', 'key', 'value', 'valueJson', 'delta']);
+
+function checkAllowedKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  path: string,
+  issues: ValidationIssue[],
+): void {
+  const unknownKeys = Object.keys(obj).filter(k => !allowed.has(k));
+  if (unknownKeys.length > 0) {
+    issues.push({
+      path,
+      message: `包含未定义字段 ${unknownKeys.join(', ')}(仅允许: ${[...allowed].join(', ')})`,
+    });
+  }
+}
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -656,6 +693,7 @@ function validateSceneFocusField(raw: unknown, issues: ValidationIssue[]): Scene
     issues.push({ path: 'sceneFocus', message: '必须是对象或 null' });
     return undefined;
   }
+  checkAllowedKeys(raw, SCENE_FOCUS_KEYS, 'sceneFocus', issues);
   const situation = nonEmptyString(raw.situation);
   if (!situation) {
     issues.push({ path: 'sceneFocus.situation', message: '必须是非空字符串' });
@@ -687,6 +725,7 @@ function validateProtagonistField(raw: unknown, issues: ValidationIssue[]): Prot
     issues.push({ path: 'protagonist', message: '必须是对象' });
     return undefined;
   }
+  checkAllowedKeys(raw, PROTAGONIST_KEYS, 'protagonist', issues);
   const out: ProtagonistDelta = {};
   const keys = ['gender', 'age', 'identity', 'appearance', 'outfit', 'condition'] as const;
   for (const key of keys) {
@@ -715,6 +754,8 @@ function validateItemEntry(
     issues.push({ path: prefix, message: '必须是对象' });
     return null;
   }
+  const beforeIssues = issues.length;
+  checkAllowedKeys(entry, ITEM_ENTRY_KEYS, prefix, issues);
   const name = nonEmptyString(entry.name);
   if (!name) {
     issues.push({ path: `${prefix}.name`, message: '必须是非空字符串' });
@@ -732,6 +773,9 @@ function validateItemEntry(
     } else {
       item.qty = entry.qty;
     }
+  } else if (mode === 'add') {
+    issues.push({ path: `${prefix}.qty`, message: '新增物品必须提供大于 0 的有限数字 qty' });
+    qtyFailed = true;
   }
   if (entry.desc !== undefined && entry.desc !== null) {
     if (typeof entry.desc !== 'string') {
@@ -755,6 +799,12 @@ function validateItemEntry(
     }
   }
   if (mode === 'add' && qtyFailed) return null;
+  if (mode === 'update' && Object.keys(item).length <= 1) {
+    if (issues.length === beforeIssues) {
+      issues.push({ path: prefix, message: 'items.update 至少需提供一项变更字段' });
+    }
+    return null;
+  }
   return item;
 }
 
@@ -764,6 +814,7 @@ function validateItemsField(raw: unknown, issues: ValidationIssue[]): SummaryDel
     issues.push({ path: 'items', message: '必须是对象' });
     return undefined;
   }
+  checkAllowedKeys(raw, TOOL_ALLOWED_KEYS.update_items, 'items', issues);
   const out: NonNullable<SummaryDelta['items']> = {};
 
   for (const bucket of ['add', 'update'] as const) {
@@ -817,6 +868,7 @@ function validateScenesField(raw: unknown, issues: ValidationIssue[]): SummaryDe
     issues.push({ path: 'scenes', message: '必须是对象' });
     return undefined;
   }
+  checkAllowedKeys(raw, TOOL_ALLOWED_KEYS.update_scenes, 'scenes', issues);
   const out: NonNullable<SummaryDelta['scenes']> = {};
 
   if (raw.add !== undefined && raw.add !== null) {
@@ -830,6 +882,7 @@ function validateScenesField(raw: unknown, issues: ValidationIssue[]): SummaryDe
           issues.push({ path: prefix, message: '必须是对象' });
           return;
         }
+        checkAllowedKeys(entry, SCENE_ADD_UPDATE_KEYS, prefix, issues);
         const path = validateNonEmptyPath(entry.path, `${prefix}.path`, issues);
         if (!path) return;
         if (entry.desc !== undefined && entry.desc !== null && typeof entry.desc !== 'string') {
@@ -854,6 +907,7 @@ function validateScenesField(raw: unknown, issues: ValidationIssue[]): SummaryDe
           issues.push({ path: prefix, message: '必须是对象' });
           return;
         }
+        checkAllowedKeys(entry, SCENE_ADD_UPDATE_KEYS, prefix, issues);
         const path = validateNonEmptyPath(entry.path, `${prefix}.path`, issues);
         if (!path) return;
         if (typeof entry.desc !== 'string') {
@@ -877,23 +931,47 @@ function validateScenesField(raw: unknown, issues: ValidationIssue[]): SummaryDe
           issues.push({ path: prefix, message: '必须是对象' });
           return;
         }
+        checkAllowedKeys(entry, SCENE_REPARENT_KEYS, prefix, issues);
         const node = validateNonEmptyPath(entry.node, `${prefix}.node`, issues);
         const newPath = validateNonEmptyPath(entry.newPath, `${prefix}.newPath`, issues);
         if (!node || !newPath) return;
         let descs: Record<string, string> | undefined;
         if (entry.descs !== undefined && entry.descs !== null) {
-          if (!isPlainObject(entry.descs)) {
-            issues.push({ path: `${prefix}.descs`, message: '必须是字符串映射对象' });
-            return;
-          }
-          descs = {};
-          for (const [k, v] of Object.entries(entry.descs)) {
-            if (v === undefined || v === null) continue;
-            if (typeof v !== 'string') {
-              issues.push({ path: `${prefix}.descs.${k}`, message: '必须是字符串' });
-              return;
+          if (Array.isArray(entry.descs)) {
+            descs = {};
+            for (let i = 0; i < entry.descs.length; i++) {
+              const item = entry.descs[i];
+              const itemPath = `${prefix}.descs[${i}]`;
+              if (!isPlainObject(item)) {
+                issues.push({ path: itemPath, message: '必须是 { name, desc } 对象' });
+                return;
+              }
+              checkAllowedKeys(item, SCENE_REPARENT_DESC_KEYS, itemPath, issues);
+              const k = nonEmptyString(item.name);
+              const v = nonEmptyString(item.desc);
+              if (!k) {
+                issues.push({ path: `${itemPath}.name`, message: '必须是非空地名字符串' });
+                return;
+              }
+              if (!v) {
+                issues.push({ path: `${itemPath}.desc`, message: '必须是非空描述字符串' });
+                return;
+              }
+              descs[k] = v;
             }
-            if (k.trim() && v.trim()) descs[k.trim()] = v.trim();
+          } else if (isPlainObject(entry.descs)) {
+            descs = {};
+            for (const [k, v] of Object.entries(entry.descs)) {
+              if (v === undefined || v === null) continue;
+              if (typeof v !== 'string') {
+                issues.push({ path: `${prefix}.descs.${k}`, message: '必须是字符串' });
+                return;
+              }
+              if (k.trim() && v.trim()) descs[k.trim()] = v.trim();
+            }
+          } else {
+            issues.push({ path: `${prefix}.descs`, message: '必须是 { name, desc } 数组或字符串映射对象' });
+            return;
           }
         }
         valid.push(descs && Object.keys(descs).length ? { node, newPath, descs } : { node, newPath });
@@ -919,11 +997,27 @@ const NPC_STRING_KEYS = [
   'affinityNote',
 ] as const;
 
-function validateNpcEntry(entry: unknown, prefix: string, issues: ValidationIssue[]): NpcDelta | null {
+const NPC_ENTRY_KEYS: ReadonlySet<string> = new Set([
+  'name',
+  ...NPC_STRING_KEYS,
+  'important',
+  'follow',
+  'affinityInner',
+  'affinityOuter',
+]);
+
+function validateNpcEntry(
+  entry: unknown,
+  mode: 'add' | 'update',
+  prefix: string,
+  issues: ValidationIssue[],
+): NpcDelta | null {
   if (!isPlainObject(entry)) {
     issues.push({ path: prefix, message: '必须是对象' });
     return null;
   }
+  const beforeIssues = issues.length;
+  checkAllowedKeys(entry, NPC_ENTRY_KEYS, prefix, issues);
   const name = nonEmptyString(entry.name);
   if (!name) {
     issues.push({ path: `${prefix}.name`, message: '必须是非空字符串' });
@@ -961,6 +1055,12 @@ function validateNpcEntry(entry: unknown, prefix: string, issues: ValidationIssu
       out[key] = cleaned;
     }
   }
+  if (mode === 'update' && Object.keys(out).length <= 1) {
+    if (issues.length === beforeIssues) {
+      issues.push({ path: prefix, message: 'npcs.update 至少需提供一项变更字段' });
+    }
+    return null;
+  }
   return out;
 }
 
@@ -970,6 +1070,7 @@ function validateNpcsField(raw: unknown, issues: ValidationIssue[]): SummaryDelt
     issues.push({ path: 'npcs', message: '必须是对象' });
     return undefined;
   }
+  checkAllowedKeys(raw, TOOL_ALLOWED_KEYS.update_npcs, 'npcs', issues);
   const out: NonNullable<SummaryDelta['npcs']> = {};
 
   for (const bucket of ['add', 'update'] as const) {
@@ -981,7 +1082,7 @@ function validateNpcsField(raw: unknown, issues: ValidationIssue[]): SummaryDelt
     }
     const valid: NpcDelta[] = [];
     list.forEach((entry, idx) => {
-      const cleaned = validateNpcEntry(entry, `npcs.${bucket}[${idx}]`, issues);
+      const cleaned = validateNpcEntry(entry, bucket, `npcs.${bucket}[${idx}]`, issues);
       if (cleaned) valid.push(cleaned);
     });
     if (valid.length) out[bucket] = valid;
@@ -1015,6 +1116,7 @@ function validatePlansField(
     issues.push({ path: 'plans', message: '必须是对象' });
     return undefined;
   }
+  checkAllowedKeys(raw, TOOL_ALLOWED_KEYS.update_plans, 'plans', issues);
   const out: NonNullable<SummaryDelta['plans']> = {};
   const updatedKeys = new Set<string>(existing?.updateKeys);
   const resolvedKeys = existing?.resolveKeys;
@@ -1030,6 +1132,7 @@ function validatePlansField(
           issues.push({ path: prefix, message: '必须是对象' });
           return;
         }
+        checkAllowedKeys(entry, PLAN_ADD_KEYS, prefix, issues);
         const content = nonEmptyString(entry.content);
         if (!content) {
           issues.push({ path: `${prefix}.content`, message: '必须是非空字符串' });
@@ -1075,6 +1178,7 @@ function validatePlansField(
           issues.push({ path: prefix, message: '必须是对象' });
           return;
         }
+        checkAllowedKeys(entry, PLAN_UPDATE_KEYS, prefix, issues);
         const key = parsePlanRefKey(entry.id, openPlanCount);
         if (!key) {
           issues.push({
@@ -1090,7 +1194,7 @@ function validatePlansField(
           issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼同时 update 和 resolve` });
           return;
         }
-        const item: PlanUpdateItem = { id: String(entry.id).trim() };
+        const item: PlanUpdateItem = { id: key };
         if (entry.content !== undefined && entry.content !== null) {
           if (typeof entry.content !== 'string') {
             issues.push({ path: `${prefix}.content`, message: '必须是字符串' });
@@ -1139,13 +1243,14 @@ function validatePlansField(
             issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼同时 update 和 resolve` });
             return;
           }
-          valid.push(entry.trim());
+          valid.push(key);
           return;
         }
         if (!isPlainObject(entry)) {
           issues.push({ path: prefix, message: '必须是对象或计划编号字符串' });
           return;
         }
+        checkAllowedKeys(entry, PLAN_RESOLVE_KEYS, prefix, issues);
         const key = parsePlanRefKey(entry.id, openPlanCount);
         if (!key) {
           issues.push({
@@ -1173,7 +1278,7 @@ function validatePlansField(
           issues.push({ path: `${prefix}.reason`, message: '必须是字符串' });
           return;
         }
-        const item: Exclude<PlanResolveItem, string> = { id: String(entry.id).trim() };
+        const item: Exclude<PlanResolveItem, string> = { id: key };
         if (outcome) item.outcome = outcome;
         if (typeof entry.reason === 'string' && entry.reason.trim()) item.reason = entry.reason.trim();
         valid.push(item);
@@ -1195,6 +1300,7 @@ function validateLifeDetailsField(
     issues.push({ path: 'lifeDetails', message: '必须是对象' });
     return undefined;
   }
+  checkAllowedKeys(raw, TOOL_ALLOWED_KEYS.update_life_details, 'lifeDetails', issues);
   const out: NonNullable<SummaryDelta['lifeDetails']> = {};
 
   if (raw.add !== undefined && raw.add !== null) {
@@ -1208,19 +1314,18 @@ function validateLifeDetailsField(
           issues.push({ path: prefix, message: '必须是对象' });
           return;
         }
+        checkAllowedKeys(entry, LIFE_DETAIL_ADD_KEYS, prefix, issues);
+        const subject = nonEmptyString(entry.subject);
+        if (!subject) {
+          issues.push({ path: `${prefix}.subject`, message: '必须提供所属人物 subject(user 或主要角色名)' });
+          return;
+        }
         const text = nonEmptyString(entry.text);
         if (!text) {
           issues.push({ path: `${prefix}.text`, message: '必须是非空字符串' });
           return;
         }
-        const item: LifeDetailAdd = { text };
-        if (entry.subject !== undefined && entry.subject !== null) {
-          if (typeof entry.subject !== 'string') {
-            issues.push({ path: `${prefix}.subject`, message: '必须是字符串' });
-          } else if (entry.subject.trim()) {
-            item.subject = entry.subject.trim();
-          }
-        }
+        const item: LifeDetailAdd = { subject, text };
         if (entry.topics !== undefined && entry.topics !== null) {
           if (!isStringArray(entry.topics)) {
             issues.push({ path: `${prefix}.topics`, message: '必须是字符串数组' });
@@ -1259,6 +1364,8 @@ function validateLifeDetailsField(
           issues.push({ path: prefix, message: '必须是对象' });
           return;
         }
+        const beforeIssues = issues.length;
+        checkAllowedKeys(entry, LIFE_DETAIL_UPDATE_KEYS, prefix, issues);
         if (!isValidDetailRef(entry.id, lifeDetailCount)) {
           issues.push({
             path: `${prefix}.id`,
@@ -1305,6 +1412,12 @@ function validateLifeDetailsField(
             item.until = entry.until.trim();
           }
         }
+        if (Object.keys(item).length <= 1) {
+          if (issues.length === beforeIssues) {
+            issues.push({ path: prefix, message: 'lifeDetails.update 至少需提供一项变更字段' });
+          }
+          return;
+        }
         valid.push(item);
       });
       if (valid.length) out.update = valid;
@@ -1349,6 +1462,7 @@ function validateKnowledgeShape(
     issues.push({ path: 'knowledge', message: '必须是对象' });
     return undefined;
   }
+  checkAllowedKeys(raw, TOOL_ALLOWED_KEYS.update_knowledge, 'knowledge', issues);
   const out: NonNullable<SummaryDelta['knowledge']> = {};
 
   if (raw.add !== undefined && raw.add !== null) {
@@ -1362,6 +1476,7 @@ function validateKnowledgeShape(
           issues.push({ path: prefix, message: '必须是对象' });
           return;
         }
+        checkAllowedKeys(entry, KNOWLEDGE_ADD_KEYS, prefix, issues);
         const who = nonEmptyString(entry.who) ?? nonEmptyString(entry.subject) ?? nonEmptyString(entry.name);
         const text = nonEmptyString(entry.text);
         if (!who) {
@@ -1389,6 +1504,7 @@ function validateKnowledgeShape(
           issues.push({ path: prefix, message: '必须是对象' });
           return;
         }
+        checkAllowedKeys(entry, KNOWLEDGE_UPDATE_KEYS, prefix, issues);
         if (!isValidKnowledgeRef(entry.id, knowledgeCount)) {
           issues.push({
             path: `${prefix}.id`,
@@ -1448,6 +1564,7 @@ function validateVarsField(raw: unknown, issues: ValidationIssue[]): VarOp[] | u
       issues.push({ path: prefix, message: '必须是对象' });
       return;
     }
+    checkAllowedKeys(entry, VAR_OP_KEYS, prefix, issues);
     const op = entry.op;
     if (op !== 'set' && op !== 'assign' && op !== 'remove' && op !== 'add') {
       issues.push({ path: `${prefix}.op`, message: '只能是 "set"、"assign"、"remove" 或 "add"' });
@@ -1459,51 +1576,66 @@ function validateVarsField(raw: unknown, issues: ValidationIssue[]): VarOp[] | u
     }
     const vo: VarOp = { op, path: entry.path };
     if (entry.key !== undefined && entry.key !== null) {
-      if (typeof entry.key !== 'string' && !(typeof entry.key === 'number' && Number.isFinite(entry.key))) {
-        issues.push({ path: `${prefix}.key`, message: '必须是字符串或有限数字' });
+      if (typeof entry.key === 'string') {
+        const trimmed = entry.key.trim();
+        if (trimmed) vo.key = trimmed;
+      } else if (typeof entry.key === 'number' && Number.isInteger(entry.key) && entry.key >= 0) {
+        vo.key = entry.key;
+      } else {
+        issues.push({ path: `${prefix}.key`, message: '必须是字符串或非负整数下标' });
         return;
       }
-      vo.key = entry.key;
-    }
-    let resolvedValue: JsonValue | undefined;
-    let hasValue = false;
-    if (entry.value !== undefined && entry.value !== null) {
-      resolvedValue = entry.value as JsonValue;
-      hasValue = true;
-    } else if (typeof entry.valueJson === 'string' && entry.valueJson.trim()) {
-      try {
-        resolvedValue = JSON.parse(entry.valueJson) as JsonValue;
-        hasValue = true;
-      } catch {
-        issues.push({ path: `${prefix}.valueJson`, message: '不是合法 JSON 字符串' });
-        return;
-      }
-    } else if ('value' in entry && entry.value === null) {
-      resolvedValue = null;
-      hasValue = true;
-    } else if (entry.valueJson !== undefined && entry.valueJson !== null) {
-      issues.push({ path: `${prefix}.valueJson`, message: '必须是合法 JSON 字符串' });
-      return;
     }
 
-    if (op === 'set') {
+    const isRoot = entry.path.trim() === '';
+    if (op === 'set' || op === 'assign') {
+      let resolvedValue: JsonValue | undefined;
+      let hasValue = false;
+      if (entry.valueJson !== undefined && entry.valueJson !== null) {
+        if (typeof entry.valueJson !== 'string') {
+          issues.push({ path: `${prefix}.valueJson`, message: '必须是合法 JSON 字符串' });
+          return;
+        }
+        if (entry.valueJson.trim()) {
+          try {
+            resolvedValue = JSON.parse(entry.valueJson) as JsonValue;
+            hasValue = true;
+          } catch {
+            issues.push({ path: `${prefix}.valueJson`, message: '不是合法 JSON 字符串' });
+            return;
+          }
+        }
+      }
+      if (!hasValue && entry.value !== undefined) {
+        resolvedValue = entry.value as JsonValue;
+        hasValue = true;
+      }
       if (!hasValue) {
-        issues.push({ path: `${prefix}.value`, message: 'set 命令必须提供 value 或 valueJson' });
+        issues.push({ path: `${prefix}.value`, message: `${op} 命令必须提供 value 或 valueJson` });
         return;
       }
-      vo.value = resolvedValue;
-    } else if (op === 'assign') {
-      if (!hasValue) {
-        issues.push({ path: `${prefix}.value`, message: 'assign 命令必须提供 value 或 valueJson' });
+      if (isRoot && op === 'set' && !isPlainObject(resolvedValue)) {
+        issues.push({ path: `${prefix}.value`, message: '根路径 set 命令的 value 必须是对象' });
+        return;
+      }
+      if (isRoot && op === 'assign' && vo.key === undefined) {
+        issues.push({ path: `${prefix}.key`, message: '根路径 assign 命令必须提供非空 key' });
         return;
       }
       vo.value = resolvedValue;
     } else if (op === 'add') {
+      if (isRoot) {
+        issues.push({ path: `${prefix}.path`, message: 'add 命令不能直接作用于空根路径' });
+        return;
+      }
       if (typeof entry.delta !== 'number' || !Number.isFinite(entry.delta)) {
         issues.push({ path: `${prefix}.delta`, message: 'add 命令必须提供有限数字 delta' });
         return;
       }
       vo.delta = entry.delta;
+    } else if (isRoot && vo.key === undefined) {
+      issues.push({ path: `${prefix}.key`, message: '根路径 remove 命令必须提供非空 key' });
+      return;
     }
     valid.push(vo);
   });
@@ -1517,6 +1649,7 @@ function validateVarsField(raw: unknown, issues: ValidationIssue[]): VarOp[] | u
 export function validateSummaryDelta(
   raw: unknown,
   ctx: SummaryValidationContext,
+  opts: { existingPlans?: SummaryDelta['plans'] } = {},
 ): ValidationResult<ValidatedSummaryDelta> {
   if (!isPlainObject(raw)) {
     return { ok: false, issues: [{ path: '$', message: '输出必须是合法 JSON 对象' }] };
@@ -1575,7 +1708,17 @@ export function validateSummaryDelta(
   const npcs = validateNpcsField(raw.npcs, issues);
   if (npcs) partial.npcs = npcs;
 
-  const plans = validatePlansField(raw.plans, ctx.openPlanCount, issues);
+  const plans = validatePlansField(
+    raw.plans,
+    ctx.openPlanCount,
+    issues,
+    opts.existingPlans
+      ? {
+          updateKeys: collectPlanRefKeys(opts.existingPlans.update, ctx.openPlanCount),
+          resolveKeys: collectPlanRefKeys(opts.existingPlans.resolve, ctx.openPlanCount),
+        }
+      : undefined,
+  );
   if (plans) partial.plans = plans;
 
   const lifeDetails = validateLifeDetailsField(raw.lifeDetails, ctx.lifeDetailCount, issues);
@@ -1615,12 +1758,19 @@ function concatOpt<T>(a?: T[], b?: T[], dedupeAcrossBase = false): T[] | undefin
   if (!a?.length) return b?.length ? [...b] : undefined;
   if (!b?.length) return [...a];
   if (!dedupeAcrossBase) return [...a, ...b];
-  const seen = new Set(a.map(stableJson));
+  const baseCounts = new Map<string, number>();
+  for (const item of a) {
+    const key = stableJson(item);
+    baseCounts.set(key, (baseCounts.get(key) ?? 0) + 1);
+  }
   const out = [...a];
   for (const item of b) {
     const key = stableJson(item);
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const remaining = baseCounts.get(key) ?? 0;
+    if (remaining > 0) {
+      baseCounts.set(key, remaining - 1);
+      continue;
+    }
     out.push(item);
   }
   return out;
@@ -1805,18 +1955,18 @@ function validateSingleToolCall(
         else slice.summary = summary;
       }
 
-      if (args.timeStart !== undefined && args.timeStart !== null) {
-        if (typeof args.timeStart !== 'string') issues.push({ path: 'timeStart', message: '必须是字符串' });
-        else if (args.timeStart.trim()) slice.timeStart = args.timeStart.trim();
-      } else if (prior?.timeStart) {
-        slice.timeStart = prior.timeStart;
+      if (args.timeStart !== undefined && args.timeStart !== null && typeof args.timeStart !== 'string') {
+        issues.push({ path: 'timeStart', message: '必须是字符串' });
+      } else {
+        const timeStart = nonEmptyString(args.timeStart) ?? nonEmptyString(prior?.timeStart);
+        if (timeStart) slice.timeStart = timeStart;
       }
 
-      if (args.timeEnd !== undefined && args.timeEnd !== null) {
-        if (typeof args.timeEnd !== 'string') issues.push({ path: 'timeEnd', message: '必须是字符串' });
-        else if (args.timeEnd.trim()) slice.timeEnd = args.timeEnd.trim();
-      } else if (prior?.timeEnd) {
-        slice.timeEnd = prior.timeEnd;
+      if (args.timeEnd !== undefined && args.timeEnd !== null && typeof args.timeEnd !== 'string') {
+        issues.push({ path: 'timeEnd', message: '必须是字符串' });
+      } else {
+        const timeEnd = nonEmptyString(args.timeEnd) ?? nonEmptyString(prior?.timeEnd);
+        if (timeEnd) slice.timeEnd = timeEnd;
       }
 
       if (!ctx.hasTimeTags) {
@@ -1825,14 +1975,16 @@ function validateSingleToolCall(
       }
 
       let locationChanged = false;
-      if (args.location !== undefined && args.location !== null) {
-        if (typeof args.location !== 'string') issues.push({ path: 'location', message: '必须是字符串' });
-        else if (args.location.trim()) {
-          slice.location = args.location.trim();
-          locationChanged = slice.location !== prior?.location;
+      if (args.location !== undefined && args.location !== null && typeof args.location !== 'string') {
+        issues.push({ path: 'location', message: '必须是字符串' });
+      } else {
+        const nextLocation = nonEmptyString(args.location);
+        if (nextLocation) {
+          slice.location = nextLocation;
+          locationChanged = nextLocation !== prior?.location;
+        } else if (prior?.location) {
+          slice.location = prior.location;
         }
-      } else if (prior?.location) {
-        slice.location = prior.location;
       }
 
       if (args.locationPath !== undefined && args.locationPath !== null) {
@@ -1849,15 +2001,22 @@ function validateSingleToolCall(
         return { issues, slice };
       }
       if (args.clear === true) {
+        const hasFocusData = ['situation', 'participants', 'tension', 'pendingBeat'].some(
+          key => args[key] !== undefined && args[key] !== null,
+        );
+        if (hasFocusData) {
+          issues.push({ path: 'clear', message: 'clear:true 不能与局势字段同时提供' });
+          return { issues, slice };
+        }
         slice.sceneFocus = null;
         return { issues, slice };
       }
       const focus = validateSceneFocusField(
         {
-          situation: args.situation,
-          participants: args.participants,
-          tension: args.tension,
-          pendingBeat: args.pendingBeat,
+          ...(args.situation !== undefined ? { situation: args.situation } : {}),
+          ...(args.participants !== undefined ? { participants: args.participants } : {}),
+          ...(args.tension !== undefined ? { tension: args.tension } : {}),
+          ...(args.pendingBeat !== undefined ? { pendingBeat: args.pendingBeat } : {}),
         },
         issues,
       );
@@ -1945,35 +2104,49 @@ export function mergeAndValidateSummaryToolCalls(
   ctx: SummaryValidationContext,
   opts: {
     requireSummary?: boolean;
-    existingSummary?: string;
     existingRecordSummary?: Partial<RecordSummaryFields>;
     existingPlans?: SummaryDelta['plans'];
   } = {},
 ): ToolMergeValidationOutput {
   const requireSummary = opts.requireSummary ?? true;
   const validToolCallIds = new Set<string>();
-  const priorRecord: Partial<RecordSummaryFields> | undefined =
-    opts.existingRecordSummary ?? (opts.existingSummary ? { summary: opts.existingSummary } : undefined);
+  const priorRecord = opts.existingRecordSummary;
 
   if (toolCalls.length === 0) {
     // 某些模型在带 tools 时仍直接把 JSON 写在正文里:允许回退解析正文 JSON,避免白白重发一轮。
     const parsed = extractPlainObject(content);
     if (parsed) {
-      const enriched = priorRecord
-        ? {
-            ...(priorRecord.summary ? { summary: priorRecord.summary } : {}),
-            ...(priorRecord.timeStart ? { timeStart: priorRecord.timeStart } : {}),
-            ...(priorRecord.timeEnd ? { timeEnd: priorRecord.timeEnd } : {}),
-            ...(priorRecord.location ? { location: priorRecord.location } : {}),
-            ...(priorRecord.locationPath ? { locationPath: priorRecord.locationPath } : {}),
-            ...parsed,
-          }
-        : parsed;
-      const result = validateSummaryDelta(enriched, ctx);
+      const enriched: Record<string, unknown> = { ...parsed };
+      if (priorRecord) {
+        if (!nonEmptyString(enriched.summary) && priorRecord.summary) enriched.summary = priorRecord.summary;
+        if (!nonEmptyString(enriched.timeStart) && priorRecord.timeStart) enriched.timeStart = priorRecord.timeStart;
+        if (!nonEmptyString(enriched.timeEnd) && priorRecord.timeEnd) enriched.timeEnd = priorRecord.timeEnd;
+        const parsedLoc = nonEmptyString(enriched.location);
+        const locationChanged = Boolean(parsedLoc && parsedLoc !== priorRecord.location);
+        if (!parsedLoc && priorRecord.location) enriched.location = priorRecord.location;
+        if (
+          (enriched.locationPath === undefined || enriched.locationPath === null) &&
+          !locationChanged &&
+          priorRecord.locationPath !== undefined
+        ) {
+          enriched.locationPath = [...priorRecord.locationPath];
+        }
+      }
+      const result = validateSummaryDelta(enriched, ctx, { existingPlans: opts.existingPlans });
       return {
         kind: 'contentFallback',
         result,
         fallbackPartial: result.ok ? result.value : (result.partial ?? {}),
+      };
+    }
+    if (!requireSummary) {
+      return {
+        kind: 'toolCalls',
+        ok: true,
+        issues: [],
+        validToolCallIds,
+        validatedDelta: {},
+        recordSummaryPartial: {},
       };
     }
     return {
@@ -1982,9 +2155,7 @@ export function mergeAndValidateSummaryToolCalls(
       issues: [
         {
           path: 'tools',
-          message: requireSummary
-            ? '未调用 record_summary 工具,且正文未包含有效 JSON'
-            : '修复轮未调用任何工具',
+          message: '未调用 record_summary 工具,且正文未包含有效 JSON',
         },
       ],
       validToolCallIds,
@@ -2048,10 +2219,10 @@ export function mergeAndValidateSummaryToolCalls(
           acceptedPlanResolveKeys.add(k);
         }
       }
-    } else if (name === 'record_summary') {
+    } else if (name === 'record_summary' && !validatedDelta.summary) {
       const partialFields = pickRecordSummaryFields(slice);
       if (Object.keys(partialFields).length > 0) {
-        recordSummaryPartial = mergeRecordSummaryFields(partialFields, recordSummaryPartial);
+        recordSummaryPartial = mergeRecordSummaryFields(recordSummaryPartial, partialFields);
       }
     }
   }
@@ -2077,6 +2248,7 @@ export function buildToolRepairMessages(
   toolCalls: ToolCall[],
   validToolCallIds: Set<string>,
   issues: ValidationIssue[],
+  requireSummary = true,
 ): ChatMsg[] {
   const out: ChatMsg[] = [];
   const issuesByCall = new Map<string, ValidationIssue[]>();
@@ -2108,7 +2280,10 @@ export function buildToolRepairMessages(
     }
   }
 
-  const lines: string[] = ['上一轮工具调用存在以下校验错误,请仅重新调用失败或缺失的工具来修复(不要重复调用已返回 ok:true 的工具):'];
+  const hint = requireSummary
+    ? '上一轮工具调用存在以下校验错误,请仅重新调用失败或缺失的工具来修复(不要重复调用已返回 ok:true 的工具):'
+    : '上一轮工具调用存在以下校验错误,请仅重新调用失败的工具来修复(不要重复调用已返回 ok:true 的工具;若该域实际无变化则无需调用任何工具,直接简短确认即可):';
+  const lines: string[] = [hint];
   for (const issue of issues.slice(0, 12)) {
     const scope = issue.toolName ? `[${issue.toolName}] ` : '';
     lines.push(`- ${scope}${issue.path}: ${issue.message}`);
@@ -2120,11 +2295,16 @@ export function buildToolRepairMessages(
   return out;
 }
 
-export function buildToolNoCallRepairMessage(issues: ValidationIssue[]): { role: 'user'; content: string } {
+export function buildToolNoCallRepairMessage(
+  issues: ValidationIssue[],
+  requireSummary = true,
+): { role: 'user'; content: string } {
   const lines = [
     '上一轮未调用所需工具,问题如下:',
     ...issues.slice(0, 12).map(i => `- ${i.path}: ${i.message}`),
-    '请直接调用对应工具提交结果(至少调用 record_summary 提交本楼摘要),不要只在正文输出思考或说明。',
+    requireSummary
+      ? '请直接调用对应工具提交结果(至少调用 record_summary 提交本楼摘要),不要只在正文输出思考或说明。'
+      : '请直接调用需要修复的对应工具提交结果,不要重复调用已通过的工具。',
   ];
   return { role: 'user', content: lines.join('\n') };
 }
@@ -2147,7 +2327,18 @@ export function buildTextRepairMessage(
   return { role: 'user', content: lines.join('\n') };
 }
 
-export function validateBatchFloors(raw: unknown, expectedCount: number): ValidationResult<ValidatedBatchResult> {
+function optionalBatchTime(raw: unknown): string | undefined {
+  if (typeof raw === 'string') return raw.trim() || undefined;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+  return undefined;
+}
+
+export function validateBatchFloors(
+  raw: unknown,
+  expectedCount: number,
+  opts: { strict?: boolean } = {},
+): ValidationResult<ValidatedBatchResult> {
+  const strict = opts.strict ?? true;
   if (!isPlainObject(raw)) {
     return { ok: false, issues: [{ path: '$', message: '输出必须是合法 JSON 对象' }] };
   }
@@ -2163,7 +2354,8 @@ export function validateBatchFloors(raw: unknown, expectedCount: number): Valida
   }
   const floors: BatchFloorEntry[] = [];
   const seenN = new Set<number>();
-  let allHaveValidN = raw.floors.length === expectedCount;
+  const hasAnyN = strict && raw.floors.some(e => isPlainObject(e) && e.n !== undefined && e.n !== null);
+  let allHaveValidN = strict && hasAnyN && raw.floors.length === expectedCount;
 
   raw.floors.forEach((entry, idx) => {
     const prefix = `floors[${idx}]`;
@@ -2179,22 +2371,39 @@ export function validateBatchFloors(raw: unknown, expectedCount: number): Valida
       return;
     }
     const item: BatchFloorEntry = { summary };
-    if (entry.n !== undefined && entry.n !== null) {
-      if (typeof entry.n !== 'number' || !Number.isInteger(entry.n) || entry.n < 1 || entry.n > expectedCount) {
-        issues.push({ path: `${prefix}.n`, message: `楼层序号 n 必须是 1..${expectedCount} 的整数` });
+    if (strict) {
+      if (entry.n !== undefined && entry.n !== null) {
+        if (typeof entry.n !== 'number' || !Number.isInteger(entry.n) || entry.n < 1 || entry.n > expectedCount) {
+          issues.push({ path: `${prefix}.n`, message: `楼层序号 n 必须是 1..${expectedCount} 的整数` });
+          allHaveValidN = false;
+        } else if (seenN.has(entry.n)) {
+          issues.push({ path: `${prefix}.n`, message: `楼层序号 n=${entry.n} 重复` });
+          allHaveValidN = false;
+        } else {
+          seenN.add(entry.n);
+          item.n = entry.n;
+        }
+      } else if (hasAnyN) {
+        issues.push({ path: `${prefix}.n`, message: `部分楼层已带序号 n,所有楼层必须提供完整的 1..${expectedCount} 序号` });
         allHaveValidN = false;
-      } else if (seenN.has(entry.n)) {
-        issues.push({ path: `${prefix}.n`, message: `楼层序号 n=${entry.n} 重复` });
-        allHaveValidN = false;
-      } else {
-        seenN.add(entry.n);
-        item.n = entry.n;
+      }
+
+      if (entry.timeStart !== undefined && entry.timeStart !== null) {
+        const ts = nonEmptyString(entry.timeStart);
+        if (!ts) issues.push({ path: `${prefix}.timeStart`, message: 'timeStart 必须是非空字符串' });
+        else item.timeStart = ts;
+      }
+      if (entry.timeEnd !== undefined && entry.timeEnd !== null) {
+        const te = nonEmptyString(entry.timeEnd);
+        if (!te) issues.push({ path: `${prefix}.timeEnd`, message: 'timeEnd 必须是非空字符串' });
+        else item.timeEnd = te;
       }
     } else {
-      allHaveValidN = false;
+      const ts = optionalBatchTime(entry.timeStart);
+      if (ts) item.timeStart = ts;
+      const te = optionalBatchTime(entry.timeEnd);
+      if (te) item.timeEnd = te;
     }
-    if (typeof entry.timeStart === 'string' && entry.timeStart.trim()) item.timeStart = entry.timeStart.trim();
-    if (typeof entry.timeEnd === 'string' && entry.timeEnd.trim()) item.timeEnd = entry.timeEnd.trim();
     floors.push(item);
   });
 
@@ -2230,8 +2439,8 @@ export function sanitizeRewriteText(text: string, maxLen: number): string {
 }
 
 /**
- * 解析查询重写的 JSON 格式响应({"intent":"...","queries":["..."]})。
- * 不是合法对象或缺少 queries 数组时返回 null,由调用方无感回退到 INTENT:/Q: 行解析。
+ * 解析查询重写的 JSON 格式响应({"intent":"...","queries":["..."]},并兼容 {"INTENT":"...","Q1":"..."} 键名)。
+ * 不是合法对象或缺少任何查询时返回 null,由调用方无感回退到 INTENT:/Q: 行解析。
  */
 export function parseQueryRewriteJson(
   raw: string,
@@ -2239,16 +2448,36 @@ export function parseQueryRewriteJson(
 ): { intent: string; queries: string[] } | null {
   const parsed = extractPlainObject(raw);
   if (!parsed) return null;
-  if (!Array.isArray(parsed.queries)) return null;
 
   const maxQueries = limits.maxQueries ?? 6;
   const maxIntentLen = limits.maxIntentLen ?? 360;
   const maxQueryLen = limits.maxQueryLen ?? 220;
 
-  const intent = typeof parsed.intent === 'string' ? sanitizeRewriteText(parsed.intent, maxIntentLen) : '';
+  let rawQueries: unknown[] | null = null;
+  if (Array.isArray(parsed.queries)) {
+    rawQueries = parsed.queries;
+  } else if (Array.isArray(parsed.Q)) {
+    rawQueries = parsed.Q;
+  } else if (Array.isArray(parsed.q)) {
+    rawQueries = parsed.q;
+  } else {
+    const numbered = Object.entries(parsed)
+      .map(([k, v]) => {
+        const m = k.match(/^q(\d+)$/i);
+        return m && typeof v === 'string' ? { n: Number(m[1]), v } : null;
+      })
+      .filter((item): item is { n: number; v: string } => Boolean(item))
+      .sort((a, b) => a.n - b.n)
+      .map(item => item.v);
+    if (numbered.length > 0) rawQueries = numbered;
+  }
+  if (!rawQueries) return null;
+
+  const rawIntent = parsed.intent ?? parsed.INTENT ?? parsed.Intent;
+  const intent = typeof rawIntent === 'string' ? sanitizeRewriteText(rawIntent, maxIntentLen) : '';
   const queries: string[] = [];
   const seen = new Set<string>();
-  for (const item of parsed.queries) {
+  for (const item of rawQueries) {
     if (typeof item !== 'string') continue;
     const q = sanitizeRewriteText(item, maxQueryLen);
     if (!q) continue;

@@ -758,8 +758,9 @@ describe('structuredRunner 与 engine 集成', () => {
     await summarizeFloor(1);
 
     expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'tools')).toBe(false);
-    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'jsonObject')).toBe(false);
+    const scope = client.channelCapabilityScope(secondaryChannel);
+    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'tools', scope)).toBe(false);
+    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'jsonObject', scope)).toBe(false);
   });
 
   it('修复轮改回正文 JSON 时合并首轮已通过域工具结果而非抹除', async () => {
@@ -989,8 +990,9 @@ describe('structuredRunner 与 engine 集成', () => {
     expect(resSpy.mock.calls[1][2]?.protocol?.responseFormat).toEqual({ type: 'json_object' });
     expect(batchChat[1].extra?.bbs_leaf?.text).toBe('批量一楼。');
     expect(batchChat[3].extra?.bbs_leaf?.text).toBe('批量二楼。');
-    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'jsonSchema')).toBe(true);
-    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'jsonObject')).toBe(false);
+    const scope = client.channelCapabilityScope(secondaryChannel);
+    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'jsonSchema', scope)).toBe(true);
+    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'jsonObject', scope)).toBe(false);
   });
 
   it('excludeParams 含 tools 时跳过 tools 档位直达 json_object,不注入工具协议提示', async () => {
@@ -1054,7 +1056,8 @@ describe('structuredRunner 与 engine 集成', () => {
       m => m.role === 'assistant',
     );
     expect(() => JSON.parse(assistantMsg!.tool_calls![0].function.arguments)).not.toThrow();
-    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'tools')).toBe(false);
+    const scope = client.channelCapabilityScope(secondaryChannel);
+    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'tools', scope)).toBe(false);
   });
 
   it('单次瞬时 Unknown error occurred 不永久禁用 tools 能力', async () => {
@@ -1090,7 +1093,8 @@ describe('structuredRunner 与 engine 集成', () => {
     await summarizeFloor(1);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(JSON.parse(JSON.parse(fetchMock.mock.calls[1][1]?.body as string).custom_include_body).tools).toBeDefined();
-    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'tools')).toBe(false);
+    const scope = client.channelCapabilityScope(secondaryChannel);
+    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'tools', scope)).toBe(false);
     expect(chat[1].extra?.bbs_leaf?.text).toBe('同档重试成功。');
   });
 

@@ -1,12 +1,15 @@
 import {
+  channelCapabilityScope,
   isAmbiguousProxyProtocolError,
   isCapabilityUnsupported,
+  isProtocolExcluded,
   isProtocolUnsupportedError,
   markCapabilityUnsupported,
   requestCompletionResult,
   type ChatMsg,
   type ResponseFormat,
   type TextChatMsg,
+  type ToolCall,
 } from '@/api/client';
 import { apiSettings, type ApiChannel } from '@/api/settings';
 import { extractJsonObject } from './json';
@@ -94,13 +97,33 @@ function summaryErrorFromRaw(raw: string, lastErr: unknown): Error {
   return new Error(raw.trim() ? '摘要失败:AI道歉或掉格式' : '摘要失败:AI空回');
 }
 
+function sanitizeToolCallsForHistory(toolCalls: ToolCall[]): ToolCall[] {
+  return toolCalls.map(tc => {
+    const rawArgs = tc.function.arguments ?? '';
+    try {
+      const parsed = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return tc;
+    } catch {
+      // 非法 JSON 参数会被 Anthropic/Gemini 兼容网关在修复轮直接 400 拒收
+    }
+    return {
+      ...tc,
+      function: {
+        ...tc.function,
+        arguments: JSON.stringify({ _invalid_json: rawArgs.slice(0, 200) }),
+      },
+    };
+  });
+}
+
 function commitProbedCapabilities(
   channel: ApiChannel | undefined,
+  scope: string,
   probedCaps: ReadonlyArray<'tools' | 'jsonSchema' | 'jsonObject'>,
 ): void {
   if (!channel) return;
   for (const cap of probedCaps) {
-    markCapabilityUnsupported(channel.url, channel.model, cap);
+    markCapabilityUnsupported(channel.url, channel.model, cap, scope);
   }
 }
 
@@ -120,19 +143,25 @@ export async function runStructuredSummary(
 ): Promise<ValidatedSummaryDelta> {
   const { validationCtx: ctx, useToolsAllowed, sendOpts } = opts;
   const channel = activeSecondaryChannel(sender);
+  const capScope = channel ? channelCapabilityScope(channel) : '';
   const mode = apiSettings.structuredOutputMode;
   const strictValidation = Boolean(channel);
-  const tiers: SummaryTier[] = channel
-    ? useToolsAllowed && mode === 'auto'
-      ? ['tools', 'jsonObject', 'text']
-      : ['jsonObject', 'text']
-    : ['text'];
+  const tiers: SummaryTier[] = [];
+  if (channel) {
+    if (useToolsAllowed && mode === 'auto' && !isProtocolExcluded(channel, 'tools')) {
+      tiers.push('tools');
+    }
+    if (!isProtocolExcluded(channel, 'response_format')) {
+      tiers.push('jsonObject');
+    }
+  }
+  tiers.push('text');
 
   const maxRetries = maxRetriesCount();
   const probedCaps: Array<'tools' | 'jsonObject'> = [];
 
   for (const tier of tiers) {
-    if (tier !== 'text' && channel && isCapabilityUnsupported(channel.url, channel.model, tier)) {
+    if (tier !== 'text' && channel && isCapabilityUnsupported(channel.url, channel.model, tier, capScope)) {
       continue;
     }
 
@@ -146,6 +175,7 @@ export async function runStructuredSummary(
       let accumulated: Partial<SummaryDelta> = {};
       let recordSummaryPartial: Partial<RecordSummaryFields> = {};
       let fallbackCandidate: Partial<SummaryDelta> | undefined;
+      let bestFallbackIssues = Infinity;
       let lastIssues: ValidationIssue[] = [];
       let lastErr: unknown;
       let lastRaw = '';
@@ -179,13 +209,13 @@ export async function runStructuredSummary(
 
           if (merged.kind === 'contentFallback') {
             if (merged.result.ok) {
-              commitProbedCapabilities(channel, probedCaps);
               const combined = mergeSummaryDeltas(accumulated, merged.result.value, { dedupeArrays: true });
               return { ...combined, summary: combined.summary ?? merged.result.value.summary };
             }
             const combinedPartial = mergeSummaryDeltas(accumulated, merged.fallbackPartial, { dedupeArrays: true });
-            if (combinedPartial.summary) {
+            if (combinedPartial.summary && merged.result.issues.length <= bestFallbackIssues) {
               fallbackCandidate = combinedPartial;
+              bestFallbackIssues = merged.result.issues.length;
             }
             lastIssues = merged.result.issues;
           } else {
@@ -195,11 +225,12 @@ export async function runStructuredSummary(
             }
             if (recordSummaryPartial.summary) {
               fallbackCandidate = mergeSummaryDeltas(accumulated, recordSummaryPartial, { dedupeArrays: true });
+            } else if (fallbackCandidate?.summary) {
+              fallbackCandidate = mergeSummaryDeltas(fallbackCandidate, accumulated, { dedupeArrays: true });
             }
 
             const remainingRequired = summaryIncompleteIssues(accumulated, ctx);
             if (merged.ok && remainingRequired.length === 0 && accumulated.summary) {
-              commitProbedCapabilities(channel, probedCaps);
               return { ...accumulated, summary: accumulated.summary };
             }
 
@@ -208,24 +239,29 @@ export async function runStructuredSummary(
           }
 
           if (attempt < maxRetries) {
+            const nextNeedSummary = summaryIncompleteIssues(accumulated, ctx).length > 0;
             if (res.toolCalls.length > 0 && merged.kind === 'toolCalls') {
               convo.push(
-                { role: 'assistant', content: res.content || null, tool_calls: res.toolCalls },
-                ...buildToolRepairMessages(res.toolCalls, merged.validToolCallIds, lastIssues),
+                {
+                  role: 'assistant',
+                  content: res.content || null,
+                  tool_calls: sanitizeToolCallsForHistory(res.toolCalls),
+                },
+                ...buildToolRepairMessages(res.toolCalls, merged.validToolCallIds, lastIssues, nextNeedSummary),
               );
             } else if (res.content.trim()) {
               convo.push(
                 { role: 'assistant', content: res.content },
                 merged.kind === 'contentFallback'
                   ? buildTextRepairMessage(lastIssues, 'summary')
-                  : buildToolNoCallRepairMessage(lastIssues),
+                  : buildToolNoCallRepairMessage(lastIssues, nextNeedSummary),
               );
             }
             console.log(`[柏宝书] 摘要工具校验第 ${attempt + 1} 轮未通过,发起局部修复:`, lastIssues);
           }
         } catch (err) {
-          if (isProtocolUnsupportedError(err, 'tools')) {
-            markCapabilityUnsupported(channel.url, channel.model, 'tools');
+          if (attempt === 0 && isProtocolUnsupportedError(err, 'tools')) {
+            markCapabilityUnsupported(channel.url, channel.model, 'tools', capScope);
             console.warn(
               '[柏宝书] 副 API 端点不支持 tools 协议,本次会话自动降级为 JSON 模式:',
               err instanceof Error ? err.message : String(err),
@@ -233,7 +269,7 @@ export async function runStructuredSummary(
             downgraded = true;
             break;
           }
-          if (isAmbiguousProxyProtocolError(err)) {
+          if (attempt === 0 && isAmbiguousProxyProtocolError(err)) {
             probedCaps.push('tools');
             console.warn(
               '[柏宝书] 副 API 代理返回模糊错误,尝试降级到 JSON 模式验证 tools 能力:',
@@ -250,9 +286,12 @@ export async function runStructuredSummary(
       }
 
       if (downgraded) continue;
-      const fallback = accumulated.summary ? accumulated : fallbackCandidate;
+      const fallback = accumulated.summary
+        ? accumulated
+        : fallbackCandidate?.summary
+          ? mergeSummaryDeltas(fallbackCandidate, accumulated, { dedupeArrays: true })
+          : undefined;
       if (fallback?.summary) {
-        commitProbedCapabilities(channel, probedCaps);
         console.warn('[柏宝书] 摘要修复额度已用尽,保留已校验字段保底落盘:', lastIssues);
         return { ...fallback, summary: fallback.summary };
       }
@@ -302,7 +341,7 @@ export async function runStructuredSummary(
         } else {
           const vr = validateSummaryDelta(parsed, ctx);
           if (vr.ok) {
-            commitProbedCapabilities(channel, probedCaps);
+            commitProbedCapabilities(channel, capScope, probedCaps);
             return vr.value;
           }
           lastIssues = vr.issues;
@@ -319,8 +358,8 @@ export async function runStructuredSummary(
           console.log(`[柏宝书] 摘要校验第 ${attempt + 1} 轮未通过,发起修复:`, lastIssues);
         }
       } catch (err) {
-        if (tier === 'jsonObject' && channel && isProtocolUnsupportedError(err, 'jsonObject')) {
-          markCapabilityUnsupported(channel.url, channel.model, 'jsonObject');
+        if (attempt === 0 && tier === 'jsonObject' && channel && isProtocolUnsupportedError(err, 'jsonObject')) {
+          markCapabilityUnsupported(channel.url, channel.model, 'jsonObject', capScope);
           console.warn(
             '[柏宝书] 副 API 端点不支持 json_object 协议,本次会话自动降级为纯文本模式:',
             err instanceof Error ? err.message : String(err),
@@ -328,7 +367,7 @@ export async function runStructuredSummary(
           downgraded = true;
           break;
         }
-        if (tier === 'jsonObject' && channel && isAmbiguousProxyProtocolError(err)) {
+        if (attempt === 0 && tier === 'jsonObject' && channel && isAmbiguousProxyProtocolError(err)) {
           probedCaps.push('jsonObject');
           console.warn(
             '[柏宝书] 副 API 代理返回模糊错误,尝试降级到纯文本模式验证 json_object 能力:',
@@ -346,7 +385,7 @@ export async function runStructuredSummary(
 
     if (downgraded) continue;
     if (bestPartial?.summary) {
-      commitProbedCapabilities(channel, probedCaps);
+      commitProbedCapabilities(channel, capScope, probedCaps);
       console.warn('[柏宝书] 摘要修复额度已用尽,保留已校验字段保底落盘:', lastIssues);
       return { ...bestPartial, summary: bestPartial.summary };
     }
@@ -366,16 +405,21 @@ async function runFixedShapeJson<T>(
     errorSubject: string;
     includeIssueReason?: boolean;
     sendOpts?: StructuredSendOptions;
-    validate: (parsed: unknown) => ValidationResult<T>;
+    validate: (parsed: unknown, strict: boolean) => ValidationResult<T>;
   },
 ): Promise<T> {
   const channel = activeSecondaryChannel(sender);
-  const tiers: FixedShapeTier[] = channel ? ['jsonSchema', 'jsonObject', 'text'] : ['text'];
+  const capScope = channel ? channelCapabilityScope(channel) : '';
+  const strictValidation = Boolean(channel);
+  const tiers: FixedShapeTier[] =
+    channel && !isProtocolExcluded(channel, 'response_format')
+      ? ['jsonSchema', 'jsonObject', 'text']
+      : ['text'];
   const maxRetries = maxRetriesCount();
   const probedCaps: Array<'jsonSchema' | 'jsonObject'> = [];
 
   for (const tier of tiers) {
-    if (tier !== 'text' && channel && isCapabilityUnsupported(channel.url, channel.model, tier)) {
+    if (tier !== 'text' && channel && isCapabilityUnsupported(channel.url, channel.model, tier, capScope)) {
       continue;
     }
 
@@ -403,9 +447,9 @@ async function runFixedShapeJson<T>(
         console.log(`[柏宝书] ${spec.logLabel}原始返回(未清洗):\n`, raw);
 
         const parsed = extractJsonObject<unknown>(raw);
-        const vr = parsed ? spec.validate(parsed) : null;
+        const vr = parsed ? spec.validate(parsed, strictValidation) : null;
         if (vr?.ok) {
-          commitProbedCapabilities(channel, probedCaps);
+          commitProbedCapabilities(channel, capScope, probedCaps);
           return vr.value;
         }
 
@@ -424,8 +468,8 @@ async function runFixedShapeJson<T>(
           console.log(`[柏宝书] ${spec.logLabel}第 ${attempt + 1} 次校验失败,发起修复:`, lastIssues);
         }
       } catch (err) {
-        if (tier !== 'text' && channel && isProtocolUnsupportedError(err, tier)) {
-          markCapabilityUnsupported(channel.url, channel.model, tier);
+        if (attempt === 0 && tier !== 'text' && channel && isProtocolUnsupportedError(err, tier)) {
+          markCapabilityUnsupported(channel.url, channel.model, tier, capScope);
           console.warn(
             `[柏宝书] 副 API 端点不支持 ${tier} 协议,本次会话自动降级:`,
             err instanceof Error ? err.message : String(err),
@@ -433,7 +477,7 @@ async function runFixedShapeJson<T>(
           downgraded = true;
           break;
         }
-        if (tier !== 'text' && channel && isAmbiguousProxyProtocolError(err)) {
+        if (attempt === 0 && tier !== 'text' && channel && isAmbiguousProxyProtocolError(err)) {
           probedCaps.push(tier);
           console.warn(
             `[柏宝书] 副 API 代理返回模糊错误,尝试降级验证 ${tier} 能力:`,
@@ -481,7 +525,7 @@ export async function runStructuredResummary(
     logLabel: opts.logLabel ?? '总结',
     errorSubject: what,
     sendOpts: opts.sendOpts,
-    validate: validateResummary,
+    validate: parsed => validateResummary(parsed),
   });
 }
 
@@ -504,7 +548,7 @@ export async function runStructuredBatchSummary(
     errorSubject: '批量摘要',
     includeIssueReason: true,
     sendOpts: opts.sendOpts,
-    validate: parsed => validateBatchFloors(parsed, floorCount),
+    validate: (parsed, strict) => validateBatchFloors(parsed, floorCount, { strict }),
   });
   return result.floors;
 }
