@@ -507,3 +507,171 @@ describe('validateBatchFloors / validateResummary / parseQueryRewriteJson', () =
     expect(parseQueryRewriteJson('{"intent":"","queries":[]}')).toBeNull();
   });
 });
+
+describe('schema 与边界校验回归', () => {
+  it('update_vars 参数均声明显式 type/anyOf,且 schema 与提示词关键约束对齐', () => {
+    const tools = buildSummaryTools({ hasTimeTags: false, includeKnowledge: true, includeVars: true });
+    const varsTool = tools.find(t => t.function.name === 'update_vars')!;
+    const opProps = (varsTool.function.parameters.properties as {
+      ops: { items: { properties: Record<string, { type?: string; anyOf?: unknown[]; description?: string }> } };
+    }).ops.items.properties;
+    for (const key of ['op', 'path', 'key', 'value', 'valueJson', 'delta']) {
+      expect(Boolean(opProps[key].type || opProps[key].anyOf?.length)).toBe(true);
+    }
+
+    const lifeTool = tools.find(t => t.function.name === 'update_life_details')!;
+    const lifeAddReq = (lifeTool.function.parameters.properties as { add: { items: { required?: string[] } } }).add.items.required;
+    expect(lifeAddReq).toContain('subject');
+
+    const plansTool = tools.find(t => t.function.name === 'update_plans')!;
+    const planResReq = (plansTool.function.parameters.properties as { resolve: { items: { required?: string[] } } }).resolve.items.required;
+    expect(planResReq).toContain('reason');
+
+    const npcsTool = tools.find(t => t.function.name === 'update_npcs')!;
+    const npcProps = (npcsTool.function.parameters.properties as {
+      add: { items: { properties: Record<string, { description?: string }> } };
+    }).add.items.properties;
+    expect(npcProps.affinityInner.description).not.toBe(npcProps.affinityOuter.description);
+
+    expect(QUERY_REWRITE_JSON_DIRECTIVE).toContain('5');
+  });
+
+  it('错键或空载荷的域工具调用被拒绝而非返回 ok:true 静默丢弃', () => {
+    const out = mergeAndValidateSummaryToolCalls(
+      [
+        toolCall('tc_sum', 'record_summary', { summary: '发生变动。', timeStart: 't1', timeEnd: 't2' }),
+        toolCall('tc_vars_bad', 'update_vars', { vars: [{ op: 'add', path: '好感度', delta: 5 }] }),
+        toolCall('tc_items_wrap', 'update_items', { items: { add: [{ name: '钥匙', qty: 1 }] } }),
+        toolCall('tc_empty', 'update_protagonist', {}),
+      ],
+      '',
+      baseCtx,
+    );
+    expect(out.result.ok).toBe(false);
+    expect(out.validToolCallIds.has('tc_sum')).toBe(true);
+    expect(out.validToolCallIds.has('tc_vars_bad')).toBe(false);
+    expect(out.validToolCallIds.has('tc_items_wrap')).toBe(false);
+    expect(out.validToolCallIds.has('tc_empty')).toBe(false);
+  });
+
+  it('工具参数为合法 JSON 且正文含三反引号或 </thinking> 时正常解析', () => {
+    const args = JSON.stringify({
+      summary: '林舟在黑板上抄下代码:\n```txt\nhello\n```\n并合上了</thinking>笔记。',
+      timeStart: 't1',
+      timeEnd: 't2',
+    });
+    const out = mergeAndValidateSummaryToolCalls([toolCall('tc_sum', 'record_summary', args)], '', baseCtx);
+    expect(out.result.ok).toBe(true);
+    if (out.result.ok) {
+      expect(out.result.value.summary).toContain('```txt');
+      expect(out.result.value.summary).toContain('</thinking>');
+    }
+  });
+
+  it('可选子字段与桶为 null 时视为省略,数字 age 规整为字符串,不误杀整条 NPC/物品', () => {
+    const res = validateSummaryDelta(
+      {
+        summary: '遇见艾琳并获得长剑。',
+        timeStart: 't1',
+        timeEnd: 't2',
+        protagonist: { outfit: '黑袍', condition: null },
+        items: { add: [{ name: '长剑', qty: 1, desc: null, location: null }], remove: null },
+        npcs: { add: [{ name: '艾琳', age: 22, title: '骑士', desc: null, location: '大厅' }], remove: null },
+        plans: { add: [{ kind: 'plan', content: '调查档案室', targetTime: null }], resolve: null },
+        lifeDetails: { add: [{ subject: '艾琳', text: '不喝咖啡', until: null }], archive: null },
+      },
+      baseCtx,
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.value.protagonist).toEqual({ outfit: '黑袍' });
+    expect(res.value.items?.add).toEqual([{ name: '长剑', qty: 1 }]);
+    expect(res.value.npcs?.add).toEqual([{ name: '艾琳', age: '22', title: '骑士', location: '大厅' }]);
+    expect(res.value.plans?.add).toEqual([{ kind: 'plan', content: '调查档案室' }]);
+    expect(res.value.lifeDetails?.add).toEqual([{ subject: '艾琳', text: '不喝咖啡' }]);
+  });
+
+  it('拒绝下游无法解析的 plan:... 以及越界/伪造的 detail:/know: 编号', () => {
+    const res = validateSummaryDelta(
+      {
+        summary: '测试编号边界。',
+        timeStart: 't1',
+        timeEnd: 't2',
+        plans: { resolve: [{ id: 'plan:leaf-1#0', outcome: 'done' }] },
+        lifeDetails: { remove: ['detail:fake'] },
+        knowledge: { remove: ['know:fake'] },
+      },
+      { ...baseCtx, openPlanCount: 1, lifeDetailCount: 0, knowledgeCount: 0 },
+    );
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    const paths = res.issues.map(i => i.path);
+    expect(paths).toContain('plans.resolve[0].id');
+    expect(paths).toContain('lifeDetails.remove[0]');
+    expect(paths).toContain('knowledge.remove[0]');
+  });
+
+  it('validateVarsField 在 value:null 与有效 valueJson 并存时优先解析 valueJson', () => {
+    const res = validateSummaryDelta(
+      {
+        summary: '更新阵营。',
+        timeStart: 't1',
+        timeEnd: 't2',
+        vars: [{ op: 'set', path: '阵营', value: null, valueJson: '{"态度":"合作"}' }],
+      },
+      baseCtx,
+    );
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value.vars).toEqual([{ op: 'set', path: '阵营', value: { 态度: '合作' } }]);
+    }
+  });
+
+  it('sceneFocus.participants 非法时不向 partial 写入空数组覆盖旧参与者', () => {
+    const res = validateSummaryDelta(
+      { summary: '交谈中。', timeStart: 't1', timeEnd: 't2', sceneFocus: { situation: '在档案室', participants: '林舟、艾琳' } },
+      baseCtx,
+    );
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.partial?.sceneFocus).toBeUndefined();
+    }
+  });
+
+  it('mergeSummaryDeltas 变更 location 但未给 locationPath 时清除旧 locationPath', () => {
+    const merged = mergeSummaryDeltas(
+      { summary: 'A', location: '旧房间', locationPath: ['王都', '旧房间'] },
+      { location: '新街道' },
+    );
+    expect(merged.location).toBe('新街道');
+    expect(merged.locationPath).toBeUndefined();
+  });
+
+  it('validateBatchFloors 按 n 纠正乱序排列并拦截重复或越界 n', () => {
+    const reordered = validateBatchFloors(
+      {
+        floors: [
+          { n: 2, summary: '第二楼' },
+          { n: 1, summary: '第一楼' },
+        ],
+      },
+      2,
+    );
+    expect(reordered.ok).toBe(true);
+    if (reordered.ok) {
+      expect(reordered.value.floors.map(f => f.summary)).toEqual(['第一楼', '第二楼']);
+    }
+
+    const dup = validateBatchFloors(
+      {
+        floors: [
+          { n: 1, summary: '第一楼' },
+          { n: 1, summary: '重复序号' },
+        ],
+      },
+      2,
+    );
+    expect(dup.ok).toBe(false);
+  });
+});
+

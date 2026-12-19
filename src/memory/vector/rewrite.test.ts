@@ -164,4 +164,74 @@ describe('query rewrite:response_format 自动降级与能力缓存', () => {
     expect(JSON.parse(body.custom_include_body)).toEqual({ enable_thinking: false });
     expect(body.messages.at(-1).content).not.toContain('【JSON 格式约束】');
   });
+
+  it('P0: ST 非流式 200 Bad Request(如 DeepSeek 拒 json_schema)探测降级到 json_object 并缓存', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ error: { message: 'Bad Request' }, quota_error: false }))
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  intent: '林舟追问钥匙下落。',
+                  queries: ['林舟 钥匙 档案室', '艾琳 抽屉 钥匙'],
+                }),
+              },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  intent: '第二次重写直达 json_object。',
+                  queries: ['档案室 卷宗'],
+                }),
+              },
+            },
+          ],
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const r1 = await rewriteQuery();
+    const r2 = await rewriteQuery();
+    expect(r1.queries).toEqual(['林舟 钥匙 档案室', '艾琳 抽屉 钥匙']);
+    expect(r2.queries).toEqual(['档案室 卷宗']);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const extra0 = JSON.parse(JSON.parse(fetchMock.mock.calls[0][1]?.body as string).custom_include_body);
+    const extra1 = JSON.parse(JSON.parse(fetchMock.mock.calls[1][1]?.body as string).custom_include_body);
+    const extra2 = JSON.parse(JSON.parse(fetchMock.mock.calls[2][1]?.body as string).custom_include_body);
+    expect(extra0.response_format.type).toBe('json_schema');
+    expect(extra1.response_format).toEqual({ type: 'json_object' });
+    expect(extra2.response_format).toEqual({ type: 'json_object' });
+  });
+
+  it('HTTP 501 不触发 5xx 重试,直接降级;非 message 结构化 error 体保留诊断信息', async () => {
+    apiSettings.vector.queryRewrite.retries = 2;
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('json_schema not implemented', { status: 501 }))
+      .mockResolvedValueOnce(
+        Response.json({
+          error: { detail: [{ type: 'extra_forbidden', loc: ['body', 'response_format'], msg: 'Extra inputs are not permitted' }] },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [{ message: { content: 'INTENT: 降级文本\nQ1: 档案室 钥匙' } }],
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await rewriteQuery();
+    expect(res).toEqual({ intent: '降级文本', queries: ['档案室 钥匙'] });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
 });
+

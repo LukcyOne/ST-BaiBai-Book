@@ -660,4 +660,281 @@ describe('structuredRunner 与 engine 集成', () => {
     expect(memory.plans[0]).toMatchObject({ content: '拿到黄铜钥匙', status: 'open', targetTime: '明天' });
     expect(memory.plans[1]).toMatchObject({ content: '核对档案室卷宗', status: 'resolved', outcome: 'done' });
   });
+
+  it('P0: 真实 ST 非流式 200 Bad Request 触发探测降级并在低档成功后缓存能力', async () => {
+    const chat = [msg(true), msg(false), msg(true), msg(false, { mes: '继续调查。' })];
+    useChat(chat);
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      // 楼 1: tools 遭 ST 吞掉错误体返回 200 Bad Request -> 探测降级到 json_object 成功并缓存 tools 不支持
+      .mockResolvedValueOnce(Response.json({ error: { message: 'Bad Request' }, quota_error: false }))
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: '第一楼探测降级成功。',
+                  timeStart: '2026/9/10 10:00',
+                  timeEnd: '2026/9/10 10:05',
+                }),
+              },
+            },
+          ],
+        }),
+      )
+      // 楼 3: 直接命中 json_object,不再浪费 tools 请求
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: '第二楼直接走缓存。',
+                  timeStart: '2026/9/10 10:05',
+                  timeEnd: '2026/9/10 10:10',
+                }),
+              },
+            },
+          ],
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await summarizeFloor(1);
+    await summarizeFloor(3);
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const body0 = JSON.parse(fetchMock.mock.calls[0][1]?.body as string);
+    const body1 = JSON.parse(fetchMock.mock.calls[1][1]?.body as string);
+    const body2 = JSON.parse(fetchMock.mock.calls[2][1]?.body as string);
+    expect(JSON.parse(body0.custom_include_body).tools).toBeDefined();
+    expect(JSON.parse(body1.custom_include_body).response_format).toEqual({ type: 'json_object' });
+    expect(JSON.parse(body2.custom_include_body).response_format).toEqual({ type: 'json_object' });
+    expect(chat[1].extra?.bbs_leaf?.text).toBe('第一楼探测降级成功。');
+    expect(chat[3].extra?.bbs_leaf?.text).toBe('第二楼直接走缓存。');
+    vi.unstubAllGlobals();
+  });
+
+  it('P0: 所有档位都返回 ST 200 Bad Request 时不污染能力缓存', async () => {
+    const chat = [msg(true), msg(false)];
+    useChat(chat);
+    settings.apiSettings.summaryMaxRetries = 0;
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => Response.json({ error: { message: 'Bad Request' }, quota_error: false }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await summarizeFloor(1);
+
+    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'tools')).toBe(false);
+    expect(client.isCapabilityUnsupported(secondaryChannel.url, secondaryChannel.model, 'jsonObject')).toBe(false);
+    vi.unstubAllGlobals();
+  });
+
+  it('修复轮改回正文 JSON 时合并首轮已通过域工具结果而非抹除', async () => {
+    const chat = [msg(true), msg(false)];
+    useChat(chat);
+
+    vi.spyOn(client, 'requestCompletionResult')
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_item',
+            type: 'function',
+            function: { name: 'update_items', arguments: JSON.stringify({ add: [{ name: '黄铜钥匙', qty: 1 }] }) },
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        content: JSON.stringify({ summary: '林舟拿到黄铜钥匙。', timeStart: '2026/9/10 10:00', timeEnd: '2026/9/10 10:05' }),
+        toolCalls: [],
+      });
+
+    await summarizeFloor(1);
+    expect(chat[1].extra?.bbs_leaf?.text).toBe('林舟拿到黄铜钥匙。');
+    expect(memory.items).toEqual([expect.objectContaining({ name: '黄铜钥匙', qty: 1 })]);
+  });
+
+  it('修复轮重复调用已成功的 update_items / update_vars 不双倍叠加', async () => {
+    const seedLeaf: LeafExtra = {
+      id: 'leaf-seed-idem',
+      text: '初始状态。',
+      delta: { varOps: [{ op: 'set', path: 'hp', value: 100 }] },
+      timeStart: '2026/9/10 09:00',
+      timeEnd: '2026/9/10 09:30',
+      createdAt: 1,
+      swipe: 0,
+      v: 1,
+    };
+    const chat = [msg(false, { extra: { bbs_leaf: seedLeaf } }), msg(true), msg(false)];
+    useChat(chat);
+
+    vi.spyOn(client, 'requestCompletionResult')
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_sum',
+            type: 'function',
+            function: { name: 'record_summary', arguments: JSON.stringify({ summary: '受伤并捡到金币。', timeStart: 't1', timeEnd: 't2' }) },
+          },
+          {
+            id: 'tc_item',
+            type: 'function',
+            function: { name: 'update_items', arguments: JSON.stringify({ add: [{ name: '金币', qty: 10 }] }) },
+          },
+          {
+            id: 'tc_var',
+            type: 'function',
+            function: { name: 'update_vars', arguments: JSON.stringify({ ops: [{ op: 'add', path: 'hp', delta: -10 }] }) },
+          },
+          {
+            id: 'tc_bad_plan',
+            type: 'function',
+            function: { name: 'update_plans', arguments: JSON.stringify({ resolve: [{ id: 'p99', outcome: 'done' }] }) },
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_item2',
+            type: 'function',
+            function: { name: 'update_items', arguments: JSON.stringify({ add: [{ name: '金币', qty: 10 }] }) },
+          },
+          {
+            id: 'tc_var2',
+            type: 'function',
+            function: { name: 'update_vars', arguments: JSON.stringify({ ops: [{ op: 'add', path: 'hp', delta: -10 }] }) },
+          },
+        ],
+      });
+
+    await summarizeFloor(2);
+    expect(memory.items).toEqual([expect.objectContaining({ name: '金币', qty: 10 })]);
+    expect(memory.vars.hp).toBe(90);
+  });
+
+  it('record_summary 局部补时间保留首轮 location/locationPath 与已有 timeStart', async () => {
+    const chat = [msg(true), msg(false)];
+    useChat(chat);
+
+    const spy = vi
+      .spyOn(client, 'requestCompletionResult')
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_sum',
+            type: 'function',
+            function: {
+              name: 'record_summary',
+              arguments: JSON.stringify({
+                summary: '林舟进入档案室。',
+                timeStart: '2026/9/10 10:00',
+                location: '档案室',
+                locationPath: ['王都', '档案室'],
+              }),
+            },
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_sum_fix',
+            type: 'function',
+            function: {
+              name: 'record_summary',
+              arguments: JSON.stringify({ timeEnd: '2026/9/10 10:05' }),
+            },
+          },
+        ],
+      });
+
+    await summarizeFloor(1);
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(chat[1].extra?.bbs_leaf?.timeStart).toBe('2026/9/10 10:00');
+    expect(chat[1].extra?.bbs_leaf?.timeEnd).toBe('2026/9/10 10:05');
+    expect(chat[1].extra?.bbs_leaf?.delta.location).toBe('档案室');
+    expect(chat[1].extra?.bbs_leaf?.delta.locationPath).toEqual(['王都', '档案室']);
+  });
+
+  it('tools 模式模型只回思考正文未调工具时,修复提示要求调用工具而非输出纯 JSON', async () => {
+    const chat = [msg(true), msg(false)];
+    useChat(chat);
+
+    const spy = vi
+      .spyOn(client, 'requestCompletionResult')
+      .mockResolvedValueOnce({ content: '<thinking>先检查一遍</thinking>', toolCalls: [] })
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_sum',
+            type: 'function',
+            function: { name: 'record_summary', arguments: JSON.stringify({ summary: '修复成功。', timeStart: 't1', timeEnd: 't2' }) },
+          },
+        ],
+      });
+
+    await summarizeFloor(1);
+    const repairMsg = spy.mock.calls[1][1].at(-1);
+    expect(repairMsg?.role).toBe('user');
+    expect(repairMsg?.content).toContain('record_summary');
+    expect(repairMsg?.content).not.toContain('唯一合法 JSON 对象');
+  });
+
+  it('首轮超时但次轮返回格式错误时,不抛出首轮陈旧超时异常', async () => {
+    const { runStructuredSummary } = await import('./structuredRunner');
+    const mockSend = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError('副 API 请求超时(>60秒)'))
+      .mockResolvedValueOnce('抱歉,我无法总结这段内容。');
+    await expect(
+      runStructuredSummary(
+        { kind: 'main', send: mockSend, label: 'main' },
+        [{ role: 'user', content: 'hi' }],
+        {
+          validationCtx: {
+            hasTimeTags: true,
+            openPlanCount: 0,
+            lifeDetailCount: 0,
+            knowledgeCount: 0,
+            includeKnowledge: false,
+            includeVars: false,
+          },
+          useToolsAllowed: false,
+        },
+      ),
+    ).rejects.toThrow('摘要失败:AI道歉或掉格式');
+  });
+
+  it('主 API 与 structuredOutputMode=off 恢复宽容旧纯文本路径,不因非致命字段多发修复请求', async () => {
+    settings.apiSettings.structuredOutputMode = 'off';
+    const chat = [msg(false)];
+    useChat(chat);
+
+    const textSpy = vi.spyOn(client, 'requestCompletion').mockResolvedValueOnce(
+      JSON.stringify({
+        summary: '宽容落盘摘要。',
+        time: '2026/9/10 10:05',
+        npcs: { add: [{ name: '艾琳', age: 22, title: '骑士', desc: null, affinityInner: 99 }] },
+        items: { add: [{ name: '长剑', qty: '1', location: null }] },
+      }),
+    );
+
+    await summarizeFloor(0);
+    expect(textSpy).toHaveBeenCalledOnce();
+    expect(chat[0].extra?.bbs_leaf?.text).toBe('宽容落盘摘要。');
+    expect(memory.npcs).toEqual([expect.objectContaining({ name: '艾琳', age: '22', title: '骑士' })]);
+    expect(memory.items).toEqual([expect.objectContaining({ name: '长剑', qty: 1 })]);
+  });
 });
+

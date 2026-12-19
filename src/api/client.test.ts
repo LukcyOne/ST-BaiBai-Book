@@ -431,4 +431,146 @@ describe('端点协议能力缓存与错误识别', () => {
     resetCapabilityCache();
     expect(isCapabilityUnsupported('https://api.example.com', 'm1', 'tools')).toBe(false);
   });
+
+  it('excludeParams 含 tools 时不残留孤立的 tool_choice 与 parallel_tool_calls', () => {
+    const body = buildRequestBody(
+      { ...channel, excludeParams: ['tools'] },
+      [{ role: 'user', content: 'summarize' }],
+      'https://api.example.com/v1',
+      false,
+      { tools: [sampleTool], toolChoice: 'auto', parallelToolCalls: true },
+    );
+    expect(body.chat_completion_source).toBe('openai');
+    expect(body.custom_include_body).toBeUndefined();
+    expect(body.tool_choice).toBe('none');
+  });
+
+  it('404 模型名含 tools 关键字或 400 拒绝 enable_thinking/鉴权失败 不误判为协议不支持;函数 schema 400 识别为 tools 不支持', () => {
+    expect(
+      isProtocolUnsupportedError(new ApiError("副 API 请求失败 (404): model 'my-tools-model' not found", 404), 'tools'),
+    ).toBe(false);
+    expect(
+      isProtocolUnsupportedError(
+        new ApiError('副 API 请求失败 (422): extra_forbidden field enable_thinking', 422),
+        'jsonSchema',
+      ),
+    ).toBe(false);
+    expect(
+      isProtocolUnsupportedError(new ApiError('副 API 请求失败 (400): Authentication failed: invalid token', 400), 'tools'),
+    ).toBe(false);
+    expect(
+      isProtocolUnsupportedError(
+        new ApiError("副 API 请求失败 (400): Invalid schema for function 'update_vars': missing type", 400),
+        'tools',
+      ),
+    ).toBe(true);
+  });
 });
+
+describe('requestCompletionResult:非标代理与流式边界回归', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function mockStContext() {
+    vi.spyOn(context, 'getContext').mockReturnValue({
+      getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+    } as unknown as STContext);
+  }
+
+  it('流式 SSE 省略 index 连续发 2 个工具(续片无 id 或重复 id)均正确归槽', async () => {
+    mockStContext();
+    const noIdContinuation = [
+      { choices: [{ delta: { tool_calls: [{ id: 'call_1', function: { name: 'record_summary', arguments: '{"sum' } }] } }] },
+      { choices: [{ delta: { tool_calls: [{ function: { arguments: 'mary":"ok"}' } }] } }] },
+      { choices: [{ delta: { tool_calls: [{ id: 'call_2', function: { name: 'update_items', arguments: '{"add":[' } }] } }] },
+      { choices: [{ delta: { tool_calls: [{ function: { arguments: '{"name":"钥匙","qty":1}]}' } }] } }] },
+    ];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValueOnce(
+        new Response(noIdContinuation.map(c => `data: ${JSON.stringify(c)}\n\n`).join('') + 'data: [DONE]\n\n'),
+      ),
+    );
+    const r1 = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(r1.toolCalls).toEqual([
+      { id: 'call_1', type: 'function', function: { name: 'record_summary', arguments: '{"summary":"ok"}' } },
+      { id: 'call_2', type: 'function', function: { name: 'update_items', arguments: '{"add":[{"name":"钥匙","qty":1}]}' } },
+    ]);
+
+    const repeatedId = [
+      { choices: [{ delta: { tool_calls: [{ id: 'call_1', function: { name: 'record_summary', arguments: '{"summary":"ok"}' } }] } }] },
+      { choices: [{ delta: { tool_calls: [{ id: 'call_2', function: { name: 'update_items', arguments: '{"add":[' } }] } }] },
+      { choices: [{ delta: { tool_calls: [{ id: 'call_2', function: { arguments: '{"name":"钥匙","qty":1}]}' } }] } }] },
+    ];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValueOnce(
+        new Response(repeatedId.map(c => `data: ${JSON.stringify(c)}\n\n`).join('') + 'data: [DONE]\n\n'),
+      ),
+    );
+    const r2 = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(r2.toolCalls).toEqual([
+      { id: 'call_1', type: 'function', function: { name: 'record_summary', arguments: '{"summary":"ok"}' } },
+      { id: 'call_2', type: 'function', function: { name: 'update_items', arguments: '{"add":[{"name":"钥匙","qty":1}]}' } },
+    ]);
+  });
+
+  it('流式 SSE 代理对不同 id 复用 index:0 时拆成独立工具调用', async () => {
+    mockStContext();
+    const reusedIndex = [
+      { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'record_summary', arguments: '{"summary":"ok"}' } }] } }] },
+      { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_2', function: { name: 'update_items', arguments: '{"add":[]}' } }] } }] },
+    ];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValueOnce(
+        new Response(reusedIndex.map(c => `data: ${JSON.stringify(c)}\n\n`).join('') + 'data: [DONE]\n\n'),
+      ),
+    );
+    const res = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(res.toolCalls).toEqual([
+      { id: 'call_1', type: 'function', function: { name: 'record_summary', arguments: '{"summary":"ok"}' } },
+      { id: 'call_2', type: 'function', function: { name: 'update_items', arguments: '{"add":[]}' } },
+    ]);
+  });
+
+  it('流式 SSE 末块 delta.content 为空串且附带整段 message.content 时不重复拼接', async () => {
+    mockStContext();
+    const sse = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: '{"summary":"hi"}' } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: '' }, message: { content: '{"summary":"hi"}' }, finish_reason: 'stop' }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('');
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(sse)));
+    const res = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(res.content).toBe('{"summary":"hi"}');
+  });
+
+  it('缺省或重复 tool_call.id 生成全局唯一编号不发生碰撞', async () => {
+    mockStContext();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValueOnce(
+        Response.json({
+          choices: [
+            {
+              message: {
+                content: null,
+                tool_calls: [
+                  { id: 'call_1', type: 'function', function: { name: 'record_summary', arguments: '{"summary":"ok"}' } },
+                  { type: 'function', function: { name: 'update_items', arguments: '{"add":[]}' } },
+                  { id: 'call_1', type: 'function', function: { name: 'update_plans', arguments: '{}' } },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    const res = await requestCompletionResult(channel, [{ role: 'user', content: 'hi' }]);
+    expect(new Set(res.toolCalls.map(t => t.id)).size).toBe(3);
+  });
+});
+
