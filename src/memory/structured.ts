@@ -1134,11 +1134,20 @@ function validateNpcsField(raw: unknown, issues: ValidationIssue[]): SummaryDelt
   return Object.keys(out).length ? out : undefined;
 }
 
+interface PlanValidationExisting {
+  sameTurnUpdateKeys?: ReadonlySet<string>;
+  sameTurnResolveKeys?: ReadonlySet<string>;
+  committedUpdateByKey?: ReadonlyMap<string, string>;
+  committedResolveByKey?: ReadonlyMap<string, string>;
+  draftUpdateKeys?: ReadonlySet<string>;
+  draftResolveKeys?: ReadonlySet<string>;
+}
+
 function validatePlansField(
   raw: unknown,
   openPlanCount: number,
   issues: ValidationIssue[],
-  existing?: { updateKeys?: ReadonlySet<string>; resolveKeys?: ReadonlySet<string> },
+  existing?: PlanValidationExisting,
 ): SummaryDelta['plans'] | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (!isPlainObject(raw)) {
@@ -1147,8 +1156,8 @@ function validatePlansField(
   }
   checkAllowedKeys(raw, TOOL_ALLOWED_KEYS.update_plans, 'plans', issues);
   const out: NonNullable<SummaryDelta['plans']> = {};
-  const updatedKeys = new Set<string>(existing?.updateKeys);
-  const resolvedKeys = new Set<string>(existing?.resolveKeys);
+  const updatedKeys = new Set<string>(existing?.sameTurnUpdateKeys);
+  const resolvedKeys = new Set<string>(existing?.sameTurnResolveKeys);
 
   if (raw.add !== undefined && raw.add !== null) {
     if (!Array.isArray(raw.add)) {
@@ -1219,7 +1228,11 @@ function validatePlansField(
           });
           return;
         }
-        if (resolvedKeys.has(key)) {
+        if (
+          resolvedKeys.has(key) ||
+          existing?.committedResolveByKey?.has(key) ||
+          existing?.draftResolveKeys?.has(key)
+        ) {
           issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼同时 update 和 resolve` });
           return;
         }
@@ -1244,6 +1257,11 @@ function validatePlansField(
         }
         if (item.content === undefined && item.targetTime === undefined) {
           issues.push({ path: prefix, message: 'update 至少需提供非空 content 或 targetTime' });
+          return;
+        }
+        const prevCommitted = existing?.committedUpdateByKey?.get(key);
+        if (prevCommitted !== undefined && prevCommitted !== stableJson(item)) {
+          issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼重复 update` });
           return;
         }
         updatedKeys.add(key);
@@ -1272,11 +1290,20 @@ function validatePlansField(
             });
             return;
           }
-          if (updatedKeys.has(key)) {
+          if (
+            updatedKeys.has(key) ||
+            existing?.committedUpdateByKey?.has(key) ||
+            existing?.draftUpdateKeys?.has(key)
+          ) {
             issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼同时 update 和 resolve` });
             return;
           }
           if (resolvedKeys.has(key)) {
+            issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼重复 resolve` });
+            return;
+          }
+          const prevCommitted = existing?.committedResolveByKey?.get(key);
+          if (prevCommitted !== undefined && prevCommitted !== stableJson(key)) {
             issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼重复 resolve` });
             return;
           }
@@ -1300,7 +1327,11 @@ function validatePlansField(
           });
           return;
         }
-        if (updatedKeys.has(key)) {
+        if (
+          updatedKeys.has(key) ||
+          existing?.committedUpdateByKey?.has(key) ||
+          existing?.draftUpdateKeys?.has(key)
+        ) {
           issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼同时 update 和 resolve` });
           return;
         }
@@ -1323,6 +1354,11 @@ function validatePlansField(
         const item: Exclude<PlanResolveItem, string> = { id: key };
         if (outcome) item.outcome = outcome;
         if (typeof entry.reason === 'string' && entry.reason.trim()) item.reason = entry.reason.trim();
+        const prevCommitted = existing?.committedResolveByKey?.get(key);
+        if (prevCommitted !== undefined && prevCommitted !== stableJson(item)) {
+          issues.push({ path: prefix, message: `计划 ${key} 不能在同一楼重复 resolve` });
+          return;
+        }
         resolvedKeys.add(key);
         valid.push(item);
       });
@@ -1771,8 +1807,8 @@ export function validateSummaryDelta(
     issues,
     opts.existingPlans
       ? {
-          updateKeys: collectPlanRefKeys(opts.existingPlans.update, ctx.openPlanCount),
-          resolveKeys: collectPlanRefKeys(opts.existingPlans.resolve, ctx.openPlanCount),
+          committedUpdateByKey: indexPlanOps(opts.existingPlans.update, ctx.openPlanCount),
+          committedResolveByKey: indexPlanOps(opts.existingPlans.resolve, ctx.openPlanCount),
         }
       : undefined,
   );
@@ -1964,6 +2000,53 @@ function collectPlanRefKeys(
   return keys;
 }
 
+function indexPlanOps(
+  items: ReadonlyArray<PlanUpdateItem | PlanResolveItem> | undefined,
+  openPlanCount: number,
+): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!items) return map;
+  for (const item of items) {
+    const rawId = typeof item === 'string' ? item : item.id;
+    const key = parsePlanRefKey(rawId, openPlanCount);
+    if (!key) continue;
+    const normalized = typeof item === 'string' ? key : { ...item, id: key };
+    map.set(key, stableJson(normalized));
+  }
+  return map;
+}
+
+export function mergeDraftWithCommittedTools(
+  draft: Partial<SummaryDelta>,
+  committed: Partial<SummaryDelta>,
+  openPlanCount: number,
+): Partial<SummaryDelta> {
+  if (Object.keys(draft).length === 0) return { ...committed };
+  if (Object.keys(committed).length === 0) return { ...draft };
+  let baseDraft = draft;
+  if (draft.plans && committed.plans) {
+    const committedUpd = collectPlanRefKeys(committed.plans.update, openPlanCount);
+    const committedRes = collectPlanRefKeys(committed.plans.resolve, openPlanCount);
+    const nextUpdate = draft.plans.update?.filter(item => {
+      const key = parsePlanRefKey(item.id, openPlanCount);
+      return !key || !committedUpd.has(key);
+    });
+    const nextResolve = draft.plans.resolve?.filter(item => {
+      const key = parsePlanRefKey(typeof item === 'string' ? item : item.id, openPlanCount);
+      return !key || !committedRes.has(key);
+    });
+    const nextPlans: NonNullable<SummaryDelta['plans']> = {
+      ...(draft.plans.add?.length ? { add: draft.plans.add } : {}),
+      ...(nextUpdate?.length ? { update: nextUpdate } : {}),
+      ...(nextResolve?.length ? { resolve: nextResolve } : {}),
+    };
+    baseDraft = { ...draft };
+    if (Object.keys(nextPlans).length > 0) baseDraft.plans = nextPlans;
+    else delete baseDraft.plans;
+  }
+  return mergeSummaryDeltas(baseDraft, committed, { dedupeArrays: true });
+}
+
 export function pickRecordSummaryFields(slice: Partial<SummaryDelta>): Partial<RecordSummaryFields> {
   const out: Partial<RecordSummaryFields> = {};
   if (slice.summary !== undefined) out.summary = slice.summary;
@@ -1998,8 +2081,7 @@ function validateSingleToolCall(
   ctx: SummaryValidationContext,
   extra: {
     existingRecordSummary?: Partial<RecordSummaryFields>;
-    existingPlanUpdateKeys?: ReadonlySet<string>;
-    existingPlanResolveKeys?: ReadonlySet<string>;
+    existingPlans?: PlanValidationExisting;
   } = {},
 ): { issues: ValidationIssue[]; slice: Partial<SummaryDelta> } {
   const issues: ValidationIssue[] = [];
@@ -2130,10 +2212,7 @@ function validateSingleToolCall(
       return { issues, slice };
     }
     case 'update_plans': {
-      const plans = validatePlansField(args, ctx.openPlanCount, issues, {
-        updateKeys: extra.existingPlanUpdateKeys,
-        resolveKeys: extra.existingPlanResolveKeys,
-      });
+      const plans = validatePlansField(args, ctx.openPlanCount, issues, extra.existingPlans);
       if (plans) slice.plans = plans;
       if (issues.length === 0 && !slice.plans) {
         issues.push({ path: name, message: '未提供任何有效计划变更(无变化请不要调用此工具)' });
@@ -2181,6 +2260,7 @@ export function mergeAndValidateSummaryToolCalls(
     allowZeroCallConfirm?: boolean;
     existingRecordSummary?: Partial<RecordSummaryFields>;
     existingPlans?: SummaryDelta['plans'];
+    draftPlans?: SummaryDelta['plans'];
   } = {},
 ): ToolMergeValidationOutput {
   const requireSummary = opts.requireSummary ?? true;
@@ -2256,8 +2336,12 @@ export function mergeAndValidateSummaryToolCalls(
   let validatedDelta: Partial<SummaryDelta> = {};
   let recordSummaryPartial: Partial<RecordSummaryFields> = {};
   let sawRecordSummary = false;
-  const acceptedPlanUpdateKeys = collectPlanRefKeys(opts.existingPlans?.update, ctx.openPlanCount);
-  const acceptedPlanResolveKeys = collectPlanRefKeys(opts.existingPlans?.resolve, ctx.openPlanCount);
+  const sameTurnPlanUpdateKeys = new Set<string>();
+  const sameTurnPlanResolveKeys = new Set<string>();
+  const committedPlanUpdateByKey = indexPlanOps(opts.existingPlans?.update, ctx.openPlanCount);
+  const committedPlanResolveByKey = indexPlanOps(opts.existingPlans?.resolve, ctx.openPlanCount);
+  const draftPlanUpdateKeys = collectPlanRefKeys(opts.draftPlans?.update, ctx.openPlanCount);
+  const draftPlanResolveKeys = collectPlanRefKeys(opts.draftPlans?.resolve, ctx.openPlanCount);
 
   for (const tc of toolCalls) {
     const rawName = tc.function.name;
@@ -2287,8 +2371,14 @@ export function mergeAndValidateSummaryToolCalls(
     const currentPriorRecord = mergeRecordSummaryFields(priorRecord ?? {}, recordSummaryPartial);
     const { issues, slice } = validateSingleToolCall(name, parsedArgs, ctx, {
       existingRecordSummary: Object.keys(currentPriorRecord).length > 0 ? currentPriorRecord : undefined,
-      existingPlanUpdateKeys: acceptedPlanUpdateKeys,
-      existingPlanResolveKeys: acceptedPlanResolveKeys,
+      existingPlans: {
+        sameTurnUpdateKeys: sameTurnPlanUpdateKeys,
+        sameTurnResolveKeys: sameTurnPlanResolveKeys,
+        committedUpdateByKey: committedPlanUpdateByKey,
+        committedResolveByKey: committedPlanResolveByKey,
+        draftUpdateKeys: draftPlanUpdateKeys,
+        draftResolveKeys: draftPlanResolveKeys,
+      },
     });
     for (const issue of issues) {
       allIssues.push({ ...issue, toolCallId: tc.id, toolName: name });
@@ -2301,10 +2391,10 @@ export function mergeAndValidateSummaryToolCalls(
       }
       if (name === 'update_plans' && slice.plans) {
         for (const k of collectPlanRefKeys(slice.plans.update, ctx.openPlanCount)) {
-          acceptedPlanUpdateKeys.add(k);
+          sameTurnPlanUpdateKeys.add(k);
         }
         for (const k of collectPlanRefKeys(slice.plans.resolve, ctx.openPlanCount)) {
-          acceptedPlanResolveKeys.add(k);
+          sameTurnPlanResolveKeys.add(k);
         }
       }
     } else if (name === 'record_summary' && !validatedDelta.summary) {

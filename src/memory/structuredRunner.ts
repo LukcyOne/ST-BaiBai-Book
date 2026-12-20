@@ -23,6 +23,8 @@ import {
   JSON_MODE_DIRECTIVE,
   JSON_OBJECT_RESPONSE_FORMAT,
   mergeAndValidateSummaryToolCalls,
+  mergeDraftWithCommittedTools,
+  mergeRecordSummaryFields,
   mergeSummaryDeltas,
   pickRecordSummaryFields,
   RESUMMARY_RESPONSE_FORMAT,
@@ -30,6 +32,7 @@ import {
   validateResummary,
   validateSummaryDelta,
   type BatchFloorEntry,
+  type RecordSummaryFields,
   type SummaryValidationContext,
   type ValidatedSummaryDelta,
   type ValidationIssue,
@@ -200,7 +203,9 @@ export async function runStructuredSummary(
         includeVars: ctx.includeVars,
       });
       const convo: ChatMsg[] = [...messages, { role: 'system', content: buildSummaryToolDirective(ctx.hasTimeTags) }];
-      let accumulated: Partial<SummaryDelta> = {};
+      let committedTools: Partial<SummaryDelta> = {};
+      let recordSummaryDraft: Partial<RecordSummaryFields> = {};
+      let contentDraft: { delta: Partial<SummaryDelta>; issueCount: number } | undefined;
       let prevTurnKind: 'toolCalls' | 'contentFallback' | null = null;
       let hasRepairHistory = false;
       const usedToolCallIds = new Set<string>();
@@ -208,6 +213,13 @@ export async function runStructuredSummary(
       let lastErr: unknown;
       let lastRaw = '';
       let downgraded = false;
+
+      const buildEffectiveView = (): Partial<SummaryDelta> => {
+        const draftBase = contentDraft
+          ? mergeSummaryDeltas(contentDraft.delta, recordSummaryDraft, { dedupeArrays: true })
+          : { ...recordSummaryDraft };
+        return mergeDraftWithCommittedTools(draftBase, committedTools, ctx.openPlanCount);
+      };
 
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
@@ -224,44 +236,60 @@ export async function runStructuredSummary(
             ...(res.finishReason ? { finishReason: res.finishReason } : {}),
           });
 
-          const needSummary = summaryIncompleteIssues(accumulated, ctx).length > 0;
-          const existingRecord = pickRecordSummaryFields(accumulated);
+          const isContentTurn = turnToolCalls.length === 0;
+          const effectiveBefore = buildEffectiveView();
+          const needSummary = summaryIncompleteIssues(effectiveBefore, ctx).length > 0;
+          const contentBase = mergeSummaryDeltas(recordSummaryDraft, committedTools, { dedupeArrays: true });
+          const existingRecord = pickRecordSummaryFields(isContentTurn ? contentBase : effectiveBefore);
           const merged = mergeAndValidateSummaryToolCalls(turnToolCalls, res.content, ctx, {
             requireSummary: needSummary,
             allowZeroCallConfirm: !needSummary && prevTurnKind === 'toolCalls' && !truncated,
             existingRecordSummary: Object.keys(existingRecord).length > 0 ? existingRecord : undefined,
-            existingPlans: accumulated.plans,
+            existingPlans: committedTools.plans,
+            draftPlans: isContentTurn ? undefined : contentDraft?.delta.plans,
           });
 
           if (merged.kind === 'contentFallback') {
             const patch = merged.result.ok ? merged.result.value : merged.fallbackPartial;
-            if (Object.keys(patch).length > 0) {
-              accumulated = mergeSummaryDeltas(accumulated, patch, { dedupeArrays: true });
-            }
-            const remainingRequired = summaryIncompleteIssues(accumulated, ctx);
-            if (merged.result.ok && remainingRequired.length === 0 && !truncated && accumulated.summary) {
-              return { ...accumulated, summary: accumulated.summary };
+            const candidate =
+              Object.keys(patch).length > 0
+                ? mergeSummaryDeltas(committedTools, patch, { dedupeArrays: true })
+                : { ...committedTools };
+            const remainingRequired = summaryIncompleteIssues(candidate, ctx);
+            if (merged.result.ok && remainingRequired.length === 0 && !truncated && candidate.summary) {
+              return { ...candidate, summary: candidate.summary };
             }
             const turnIssues = merged.result.ok ? [...remainingRequired] : [...merged.result.issues];
             if (truncated) {
               console.warn('[柏宝书] 摘要工具正文回退响应触及 max_tokens 截断(finish_reason=length)');
               turnIssues.push({
                 path: '$',
-                message: '输出达到 max_tokens 上限被截断,请精简思考内容后仅补充缺失或出错的字段',
+                message: '输出达到 max_tokens 上限被截断,请大幅精简思考内容并直接输出完整合法 JSON',
               });
             }
             lastIssues = turnIssues.length ? turnIssues : remainingRequired;
+            const shouldReplaceDraft =
+              Object.keys(patch).length > 0 &&
+              (!contentDraft ||
+                (Boolean(patch.summary) && (!contentDraft.delta.summary || lastIssues.length <= contentDraft.issueCount)) ||
+                (!contentDraft.delta.summary && lastIssues.length <= contentDraft.issueCount));
+            if (shouldReplaceDraft) {
+              contentDraft = { delta: patch, issueCount: lastIssues.length };
+              recordSummaryDraft = {};
+            }
           } else {
             if (Object.keys(merged.validatedDelta).length > 0) {
-              accumulated = mergeSummaryDeltas(accumulated, merged.validatedDelta, { dedupeArrays: true });
+              committedTools = mergeSummaryDeltas(committedTools, merged.validatedDelta, { dedupeArrays: true });
+              if (merged.validatedDelta.summary) recordSummaryDraft = {};
             }
-            if (Object.keys(merged.recordSummaryPartial).length > 0) {
-              accumulated = mergeSummaryDeltas(accumulated, merged.recordSummaryPartial, { dedupeArrays: true });
+            if (!merged.validatedDelta.summary && Object.keys(merged.recordSummaryPartial).length > 0) {
+              recordSummaryDraft = mergeRecordSummaryFields(recordSummaryDraft, merged.recordSummaryPartial);
             }
 
-            const remainingRequired = summaryIncompleteIssues(accumulated, ctx);
-            if (merged.ok && remainingRequired.length === 0 && !truncated && accumulated.summary) {
-              return { ...accumulated, summary: accumulated.summary };
+            const effective = buildEffectiveView();
+            const remainingRequired = summaryIncompleteIssues(effective, ctx);
+            if (merged.ok && remainingRequired.length === 0 && !truncated && effective.summary) {
+              return { ...effective, summary: effective.summary };
             }
 
             const turnIssues = merged.ok ? [...remainingRequired] : [...merged.issues];
@@ -278,7 +306,7 @@ export async function runStructuredSummary(
 
           prevTurnKind = merged.kind;
           if (attempt < maxRetries) {
-            const nextNeedSummary = summaryIncompleteIssues(accumulated, ctx).length > 0;
+            const nextNeedSummary = summaryIncompleteIssues(buildEffectiveView(), ctx).length > 0;
             if (turnToolCalls.length > 0 && merged.kind === 'toolCalls') {
               hasRepairHistory = true;
               convo.push(
@@ -327,9 +355,10 @@ export async function runStructuredSummary(
       }
 
       if (downgraded) continue;
-      if (accumulated.summary) {
+      const fallback = buildEffectiveView();
+      if (fallback.summary) {
         console.warn('[柏宝书] 摘要修复额度已用尽,保留已校验字段保底落盘:', lastIssues);
-        return { ...accumulated, summary: accumulated.summary };
+        return { ...fallback, summary: fallback.summary };
       }
       throw summaryErrorFromRaw(lastRaw, lastErr);
     }
