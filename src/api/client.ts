@@ -186,10 +186,14 @@ const CAPABILITY_KEYWORD_RE: Record<EndpointCapabilityKey, RegExp> = {
 
 const AMBIGUOUS_STATUS_TEXT_RE =
   /^(?:(?:400|422|501)\s+)?(?:bad\s+request|unprocessable\s+(?:entity|content)|not\s+implemented)$/i;
+const AMBIGUOUS_METADATA_SUFFIX_RE =
+  /(?:\s+(?:code=(?:400|422|501|bad_request|invalid_request_error|unprocessable_entity|not_implemented)|type=(?:invalid_request_error|bad_request(?:_error)?|unprocessable_entity)))+$/i;
 
-function unwrapAmbiguousErrorTail(raw: string): string {
+function unwrapAmbiguousErrorTail(raw: string): { tail: string; status?: number } {
   let tail = raw.trim();
+  let status: number | undefined;
   for (let i = 0; i < 3; i++) {
+    if (tail.startsWith('{') || tail.startsWith('[')) break;
     const m = tail.match(/^[^:：\n]{1,40}[:：]\s*(.*)$/);
     if (!m) break;
     tail = m[1].trim();
@@ -197,10 +201,13 @@ function unwrapAmbiguousErrorTail(raw: string): string {
   if (tail.startsWith('{') || tail.startsWith('[')) {
     try {
       const info = extractEnvelopeError(JSON.parse(tail));
-      if (info?.message) tail = info.message.trim();
+      if (info) {
+        status = info.status;
+        if (info.message) tail = info.message.trim();
+      }
     } catch {}
   }
-  return tail;
+  return { tail: tail.replace(AMBIGUOUS_METADATA_SUFFIX_RE, '').trim(), status };
 }
 
 /**
@@ -221,7 +228,7 @@ export function isProtocolUnsupportedError(err: unknown, cap: EndpointCapability
   if (status === 501 && !UNRELATED_PARAM_RE.test(msg)) {
     return true;
   }
-  if (status !== undefined && GENERIC_UNKNOWN_PARAM_RE.test(msg) && !UNRELATED_PARAM_RE.test(msg)) {
+  if (err instanceof ApiError && GENERIC_UNKNOWN_PARAM_RE.test(msg) && !UNRELATED_PARAM_RE.test(msg)) {
     return true;
   }
   return false;
@@ -236,9 +243,10 @@ export function isAmbiguousProxyProtocolError(err: unknown): boolean {
   if (err.status !== undefined && !AMBIGUOUS_PROBE_STATUSES.has(err.status)) return false;
   const msg = (err.message || '').trim();
   if (!msg || NON_PROTOCOL_ERROR_RE.test(msg) || UNRELATED_PARAM_RE.test(msg)) return false;
-  const tail = unwrapAmbiguousErrorTail(msg);
-  if (!tail) return err.status !== undefined;
-  return AMBIGUOUS_STATUS_TEXT_RE.test(tail);
+  const unwrapped = unwrapAmbiguousErrorTail(msg);
+  if (unwrapped.status !== undefined && !AMBIGUOUS_PROBE_STATUSES.has(unwrapped.status)) return false;
+  if (!unwrapped.tail) return err.status !== undefined;
+  return AMBIGUOUS_STATUS_TEXT_RE.test(unwrapped.tail);
 }
 
 export interface SignalOptions {
@@ -436,7 +444,7 @@ async function requestCompletionResultAtUrl(
 
     if (!resp.ok) {
       const text = await resp.text().catch(() => '');
-      throw new ApiError(`副 API 请求失败 (${resp.status}): ${text.slice(0, 300)}`, resp.status);
+      throw new ApiError(`副 API 请求失败 (${resp.status}): ${formatHttpErrorDetail(text)}`, resp.status);
     }
 
     if (stream) {
@@ -550,6 +558,17 @@ export function extractEnvelopeError(data: unknown): UpstreamErrorInfo | null {
   };
 }
 
+export function formatHttpErrorDetail(rawText: string): string {
+  const trimmed = rawText.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const info = extractEnvelopeError(JSON.parse(trimmed));
+      if (info?.message) return info.message;
+    } catch {}
+  }
+  return rawText.slice(0, 300);
+}
+
 function assignUniqueToolCallIds(
   entries: Array<{ rawId: string; name: string; arguments: string }>,
 ): ToolCall[] {
@@ -660,8 +679,8 @@ function createSseAccumulator() {
     incomingArgsIsObject: boolean,
     incomingArgsStr: string,
   ): boolean => {
-    if (incomingId && existing.id) {
-      return existing.id !== incomingId;
+    if (incomingId && existing.id && existing.id !== incomingId) {
+      return true;
     }
     const trimmedIn = incomingName.trim();
     const trimmedEx = existing.name.trim();
@@ -854,7 +873,7 @@ function createSseAccumulator() {
       .filter(slot => Boolean(slot.name));
     const deltaToolCalls = assignUniqueToolCallIds(orderedEntries);
     return {
-      content: (out || fallbackContent).trim(),
+      content: out.trim() || fallbackContent.trim(),
       toolCalls: deltaToolCalls.length > 0 ? deltaToolCalls : fallbackToolCalls,
       ...(finishReason ? { finishReason } : {}),
     };
