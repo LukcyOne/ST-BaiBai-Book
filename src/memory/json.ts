@@ -6,6 +6,10 @@ export function extractJsonObject<T = unknown>(raw: string): T | null {
   if (!raw || typeof raw !== 'string') return null;
 
   let s = raw.trim();
+  if (s.startsWith('{') && s.endsWith('}')) {
+    const exact = tryParse<unknown>(s);
+    if (exact && typeof exact === 'object' && !Array.isArray(exact)) return exact as T;
+  }
 
   // 去掉 <think>…</think> / <thinking>…</thinking> 思维链(大小写不敏感)
   s = s.replace(/<think(?:ing)?\b[\s\S]*?<\/think(?:ing)?>/gi, '').trim();

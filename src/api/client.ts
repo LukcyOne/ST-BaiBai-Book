@@ -12,10 +12,62 @@ import type { ApiChannel } from './settings';
 export const GENERATE_URL = '/api/backends/chat-completions/generate';
 const DEFAULT_TIMEOUT_SEC = 180;
 
-export interface ChatMsg {
-  role: 'system' | 'user' | 'assistant';
-  content: string;
+export interface ToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
 }
+
+/** 纯文本消息(主 API generateRaw 与 ST 预设模式不支持 tool 角色或空 content)。 */
+export type TextChatMsg =
+  | { role: 'system' | 'user'; content: string }
+  | { role: 'assistant'; content: string };
+
+export type ChatMsg =
+  | { role: 'system' | 'user'; content: string }
+  | { role: 'assistant'; content: string | null; tool_calls?: ToolCall[] }
+  | { role: 'tool'; tool_call_id: string; name?: string; content: string };
+
+export interface ToolDefinition {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+    strict?: boolean;
+  };
+}
+
+export type ToolChoice = 'none' | 'auto' | 'required' | { type: 'function'; function: { name: string } };
+
+export type ResponseFormat =
+  | { type: 'json_object' }
+  | {
+      type: 'json_schema';
+      json_schema: {
+        name: string;
+        strict?: boolean;
+        schema: Record<string, unknown>;
+      };
+    };
+
+export interface CompletionProtocolOptions {
+  tools?: ToolDefinition[];
+  toolChoice?: ToolChoice;
+  parallelToolCalls?: boolean;
+  responseFormat?: ResponseFormat;
+}
+
+export interface CompletionResult {
+  content: string;
+  toolCalls: ToolCall[];
+  finishReason?: string;
+}
+
+export type EndpointCapabilityKey = 'tools' | 'jsonSchema' | 'jsonObject';
 
 export class ApiError extends Error {
   constructor(message: string, readonly status?: number) {
@@ -43,8 +95,166 @@ function alternateUrl(url: string): string {
   return /\/v1$/i.test(url) ? url.replace(/\/v1$/i, '') : `${url}/v1`;
 }
 
-export interface RequestOptions {
+const unsupportedCapabilities = new Map<string, Set<EndpointCapabilityKey>>();
+
+function hashScopeToken(raw: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < raw.length; i++) {
+    h ^= raw.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16);
+}
+
+export function isProtocolExcluded(
+  channel: Pick<ApiChannel, 'excludeParams'>,
+  key: 'tools' | 'response_format',
+): boolean {
+  return (channel.excludeParams ?? []).some(p => p.trim() === key);
+}
+
+export function channelCapabilityScope(
+  channel: Pick<ApiChannel, 'key' | 'excludeParams' | 'stream' | 'reasoningEffort'>,
+): string {
+  const excluded = (channel.excludeParams ?? [])
+    .map(p => p.trim())
+    .filter(Boolean)
+    .sort()
+    .join(',');
+  return [
+    hashScopeToken((channel.key || '').trim()),
+    channel.stream ? '1' : '0',
+    (channel.reasoningEffort || '').trim(),
+    excluded,
+  ].join('|');
+}
+
+export function rewriteCapabilityScope(key: string): string {
+  return `rewrite|${hashScopeToken((key || '').trim())}`;
+}
+
+export function endpointCapabilityKey(url: string, model: string, scope = ''): string {
+  const base = `${normalizeUrl(url)}::${model.trim()}`;
+  return scope ? `${base}::${scope}` : base;
+}
+
+export function isCapabilityUnsupported(
+  url: string,
+  model: string,
+  cap: EndpointCapabilityKey,
+  scope = '',
+): boolean {
+  return unsupportedCapabilities.get(endpointCapabilityKey(url, model, scope))?.has(cap) ?? false;
+}
+
+export function markCapabilityUnsupported(
+  url: string,
+  model: string,
+  cap: EndpointCapabilityKey,
+  scope = '',
+): void {
+  const key = endpointCapabilityKey(url, model, scope);
+  let caps = unsupportedCapabilities.get(key);
+  if (!caps) {
+    caps = new Set();
+    unsupportedCapabilities.set(key, caps);
+  }
+  caps.add(cap);
+}
+
+export function resetCapabilityCache(): void {
+  unsupportedCapabilities.clear();
+}
+
+const PROTOCOL_REJECT_STATUSES = new Set([400, 404, 422, 501]);
+const AMBIGUOUS_PROBE_STATUSES = new Set([400, 422, 501]);
+const NON_PROTOCOL_ERROR_RE =
+  /超时|timed?\s*out|aborted|unauthorized|authentication\s+failed|auth[\s_-]*failed|invalid[\s_-]*(?:api[\s_-]*key|token)|incorrect[\s_-]*api[\s_-]*key|permission\s+denied|permission_error|rate\s*limit|too\s+many\s+requests|insufficient[\s_-]*(quota|balance|credit)|context\s*length|maximum\s+context|overloaded_error|server_error|service\s+unavailable|internal\s+server\s+error|bad\s+gateway|gateway\s+timeout|temporarily\s+(?:unavailable|not\s+available)|返回空内容|model\s+(?:['"`][^'"`]+['"`]|[a-z0-9._:/-]+)\s+(?:not\s+found|is\s+not\s+available|does\s+not\s+exist)|(?:unknown|invalid)\s+model\b/i;
+const REJECTION_CUE_RE =
+  /not\s+support|unsupported|does\s+not\s+support|doesn'?t\s+support|no\s+endpoints?\s+found\s+that\s+support|invalid|unknown|unrecognized|unexpected|disallowed|forbidden|extra_forbidden|not\s+allowed|not\s+permitted|must\s+be|only\s+support|not\s+available|not\s+implemented|disabled|not\s+enabled|requires\s+(?:--[a-z0-9-]+|enabling|enable)|不支持|不允许|无效|未启用/i;
+const GENERIC_UNKNOWN_PARAM_RE =
+  /\b(unsupported\s+parameter|extra_forbidden|unknown\s+field|unrecognized\s+request\s+argument|extra\s+inputs\s+are\s+not\s+permitted)\b/i;
+const UNRELATED_PARAM_RE =
+  /\b(temperature|max_tokens|presence_penalty|frequency_penalty|reasoning_effort|enable_thinking|top_p|top_k|messages)\b/i;
+
+const CAPABILITY_KEYWORD_RE: Record<EndpointCapabilityKey, RegExp> = {
+  tools:
+    /\b(tools|tool[\s_-]*choice|parallel_tool_calls|function[\s_-]*call(?:s|ing)?|function_declarations|tool[\s_-]*use|tool[\s_-]*call(?:s|ing)?)\b|invalid\s+schema\s+for\s+function|工具调用|函数调用/i,
+  jsonSchema: /\b(json_schema|response_format|structured\s+output(?:s)?)\b|结构化输出/i,
+  jsonObject: /\b(json_object|response_format|structured\s+output(?:s)?)\b|结构化输出/i,
+};
+
+const AMBIGUOUS_STATUS_TEXT_RE =
+  /^(?:(?:400|422|501)\s+)?(?:bad\s+request|unprocessable\s+(?:entity|content)|not\s+implemented)$/i;
+const AMBIGUOUS_METADATA_SUFFIX_RE =
+  /(?:\s+(?:code=(?:400|422|501|bad_request|invalid_request_error|unprocessable_entity|not_implemented)|type=(?:invalid_request_error|bad_request(?:_error)?|unprocessable_entity)))+$/i;
+
+function unwrapAmbiguousErrorTail(raw: string): { tail: string; status?: number } {
+  let tail = raw.trim();
+  let status: number | undefined;
+  for (let i = 0; i < 3; i++) {
+    if (tail.startsWith('{') || tail.startsWith('[')) break;
+    const m = tail.match(/^[^:：\n]{1,40}[:：]\s*(.*)$/);
+    if (!m) break;
+    tail = m[1].trim();
+  }
+  if (tail.startsWith('{') || tail.startsWith('[')) {
+    try {
+      const info = extractEnvelopeError(JSON.parse(tail));
+      if (info) {
+        status = info.status;
+        if (info.message) tail = info.message.trim();
+      }
+    } catch {}
+  }
+  return { tail: tail.replace(AMBIGUOUS_METADATA_SUFFIX_RE, '').trim(), status };
+}
+
+/**
+ * 判断异常是否属于端点明确拒绝某项结构化协议(tools / json_schema / json_object)。
+ * 只认 400/404/422/501 或 ST 代理 200 包装的上游错误体;绝不把 401/403/429/5xx/超时误判为协议不支持。
+ */
+export function isProtocolUnsupportedError(err: unknown, cap: EndpointCapabilityKey): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === 'AbortError') return false;
+  const status = err instanceof ApiError ? err.status : undefined;
+  if (status !== undefined && !PROTOCOL_REJECT_STATUSES.has(status)) return false;
+  const msg = err.message || '';
+  if (!msg || NON_PROTOCOL_ERROR_RE.test(msg)) return false;
+
+  if (CAPABILITY_KEYWORD_RE[cap].test(msg)) {
+    return status === 501 || REJECTION_CUE_RE.test(msg);
+  }
+  if (status === 501 && !UNRELATED_PARAM_RE.test(msg)) {
+    return true;
+  }
+  if (err instanceof ApiError && GENERIC_UNKNOWN_PARAM_RE.test(msg) && !UNRELATED_PARAM_RE.test(msg)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * ST 代理在非流式(200 包装)或流式(透传 400/422/501)遇上游报错时可能只保留模糊状态文案。
+ * 识别此类模糊错误,供调用方探测降级并在低档成功后才缓存能力。
+ */
+export function isAmbiguousProxyProtocolError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  if (err.status !== undefined && !AMBIGUOUS_PROBE_STATUSES.has(err.status)) return false;
+  const msg = (err.message || '').trim();
+  if (!msg || NON_PROTOCOL_ERROR_RE.test(msg) || UNRELATED_PARAM_RE.test(msg)) return false;
+  const unwrapped = unwrapAmbiguousErrorTail(msg);
+  if (unwrapped.status !== undefined && !AMBIGUOUS_PROBE_STATUSES.has(unwrapped.status)) return false;
+  if (!unwrapped.tail) return err.status !== undefined;
+  return AMBIGUOUS_STATUS_TEXT_RE.test(unwrapped.tail);
+}
+
+export interface SignalOptions {
   signal?: AbortSignal;
+}
+
+export interface RequestOptions extends SignalOptions {
+  protocol?: CompletionProtocolOptions;
 }
 
 function validTimeoutSec(value: unknown): number {
@@ -85,6 +295,14 @@ async function withTimeout<T>(
   }
 }
 
+export async function requestCompletionResult(
+  channel: ApiChannel,
+  messages: ChatMsg[],
+  opts: RequestOptions = {},
+): Promise<CompletionResult> {
+  return requestCompletionResultAtUrl(channel, messages, normalizeUrl(channel.url), opts);
+}
+
 /**
  * 发起一次补全请求,返回文本内容。
  */
@@ -99,14 +317,13 @@ export async function requestCompletion(
 /**
  * 构造发给 ST 代理的请求体(纯函数,便于测两条分支的产物)。
  *
- * 两条分支,按渠道有没有设思考强度二选一:
+ * 两条分支,按渠道有没有设思考强度或结构化协议(tools / response_format)二选一:
  *
- * ① 未设(reasoningEffort 为空 = auto):走 `chat_completion_source: 'openai'`,
+ * ① 未设思考强度且无结构化协议:走 `chat_completion_source: 'openai'`,
  *    与加本功能之前**逐字节一致**——存量用户零变化。
  *
- * ② 已设:走 `'custom'`。因为 ST 代理对 openai 源的 reasoning_effort 卡**模型名白名单**
- *    (src/constants.js 的 OPENAI_REASONING_EFFORT_MODELS,精确匹配 o1/o3/gpt-5 那批),
- *    模型名对不上就静默丢弃、还照样返回 200(实测确认),用户设了却无效且看不出来。
+ * ② 已设思考强度或带 tools / response_format:走 `'custom'`。因为 ST 代理对 openai 源的
+ *    reasoning_effort 卡模型名白名单,且非 custom 源不透传自定义 response_format / tools 扩展。
  *    custom 源的 custom_include_body 由服务端 mergeObjectWithYaml 直接并进上游请求体,
  *    不过任何白名单,任意字段/嵌套对象都能透传。
  *
@@ -122,13 +339,8 @@ export async function requestCompletion(
  *   退回用 ST 的 Custom 密钥,可能把用户另一个服务商的 key 发到本端点。
  *   故一律用 JSON.stringify 生成(YAML 是 JSON 的超集),转义交给它,不手拼。
  *
- * 另:请求体固定带 `tool_choice: 'none'`,这是给第三方 fetch 拦截器的声明式放行握手。
- * 酒馆助手预设脚本(如 Kemini Dramatron 面板)可能 monkey-patch `window.parent.fetch`,
- * 拦截所有 `/api/backends/…/generate` 请求并塞入合成工具 + 控制消息,把摘要劫持成
- * 工具调用(实测拖慢数倍)。这类拦截器普遍支持「调用方自带 tool_choice 就放行」
- * (Dramatron 的 callerControlsTools 对 'none' 明确 bypass),所以我们主动声明不用工具。
- * 对上游无影响:ST 服务端只在 tools 为非空数组时才转发 tool_choice
- * (src/endpoints/backends/chat-completions.js),本函数从不发 tools,该字段到不了服务商。
+ * 另:请求体顶层带 `tool_choice`(无工具时 `'none'`,有工具时取调用方指定的 `toolChoice ?? 'auto'`),
+ * 给第三方 fetch 拦截器(如 Dramatron 的 callerControlsTools)作放行握手,防止被劫持注入合成工具。
  *
  * (与柏宝绘 src/api/client.ts 的同名函数同源,行为保持一致。)
  */
@@ -137,43 +349,63 @@ export function buildRequestBody(
   messages: ChatMsg[],
   reverseProxy: string,
   stream: boolean,
+  protocol?: CompletionProtocolOptions,
 ): Record<string, unknown> {
-  const effort = channel.reasoningEffort?.trim() ?? '';
+  const excludedKeys = (channel.excludeParams ?? []).map(p => p.trim()).filter(Boolean);
+  const excludedSet = new Set(excludedKeys);
+  const effort = excludedSet.has('reasoning_effort') ? '' : (channel.reasoningEffort?.trim() ?? '');
+  const hasTools = Boolean(protocol?.tools?.length) && !excludedSet.has('tools');
+  const hasResponseFormat = Boolean(protocol?.responseFormat) && !excludedSet.has('response_format');
+  const useCustom = Boolean(effort) || hasTools || hasResponseFormat;
+  const topToolChoice: ToolChoice = hasTools ? (protocol?.toolChoice ?? 'auto') : 'none';
+
   const common = {
     model: channel.model,
     messages,
     temperature: channel.temperature ?? 1.0,
     max_tokens: channel.maxTokens ?? 65535,
     stream,
-    // 不用工具:见函数头注释,防第三方 fetch 拦截器把摘要改写成工具调用
-    tool_choice: 'none',
+    // 顶层声明 tool_choice:给第三方 fetch 拦截器的 callerControlsTools 放行握手
+    tool_choice: topToolChoice,
     // 静默:不影响主对话状态
     presence_penalty: 0,
     frequency_penalty: 0,
   };
 
-  const body: Record<string, unknown> = effort
-    ? {
-        chat_completion_source: 'custom',
-        custom_url: reverseProxy,
-        custom_include_headers: JSON.stringify({ Authorization: `Bearer ${channel.key || ''}` }),
-        custom_include_body: JSON.stringify({ reasoning_effort: effort }),
-        ...common,
+  let body: Record<string, unknown>;
+  if (useCustom) {
+    const extraBody: Record<string, unknown> = {};
+    if (effort) extraBody.reasoning_effort = effort;
+    if (hasTools && protocol?.tools) {
+      extraBody.tools = protocol.tools;
+      extraBody.tool_choice = topToolChoice;
+      if (protocol.parallelToolCalls !== undefined) {
+        extraBody.parallel_tool_calls = protocol.parallelToolCalls;
       }
-    : {
-        chat_completion_source: 'openai',
-        reverse_proxy: reverseProxy,
-        proxy_password: channel.key || '',
-        ...common,
-      };
+    }
+    if (hasResponseFormat && protocol?.responseFormat) {
+      extraBody.response_format = protocol.responseFormat;
+    }
+    for (const key of excludedKeys) delete extraBody[key];
+
+    body = {
+      chat_completion_source: 'custom',
+      custom_url: reverseProxy,
+      custom_include_headers: JSON.stringify({ Authorization: `Bearer ${channel.key || ''}` }),
+      ...(Object.keys(extraBody).length > 0 ? { custom_include_body: JSON.stringify(extraBody) } : {}),
+      ...common,
+    };
+  } else {
+    body = {
+      chat_completion_source: 'openai',
+      reverse_proxy: reverseProxy,
+      proxy_password: channel.key || '',
+      ...common,
+    };
+  }
 
   // 排除参数:把用户指定的字段从 body 删掉,规避不接受这些参数的兼容端点报错。
-  // 注:固定路由字段(chat_completion_source/reverse_proxy 等)不应被删,但全凭用户填写,
-  // 这里只做忠实剔除——文案会提示填采样参数名(temperature/max_tokens/...)。
-  for (const p of channel.excludeParams ?? []) {
-    const key = p.trim();
-    if (key) delete body[key];
-  }
+  for (const key of excludedKeys) delete body[key];
   return body;
 }
 
@@ -183,12 +415,23 @@ async function requestCompletionAtUrl(
   reverseProxy: string,
   opts: RequestOptions = {},
 ): Promise<string> {
+  const res = await requestCompletionResultAtUrl(channel, messages, reverseProxy, opts);
+  if (!res.content) throw new ApiError('副 API 返回空内容');
+  return res.content;
+}
+
+async function requestCompletionResultAtUrl(
+  channel: ApiChannel,
+  messages: ChatMsg[],
+  reverseProxy: string,
+  opts: RequestOptions = {},
+): Promise<CompletionResult> {
   const ctx = getContext();
   if (!ctx) throw new ApiError('SillyTavern 上下文不可用');
   if (!channel.url || !channel.model) throw new ApiError('副 API 渠道未配置完整(缺 url 或 model)');
 
   const stream = channel.stream ?? false;
-  const body = buildRequestBody(channel, messages, reverseProxy, stream);
+  const body = buildRequestBody(channel, messages, reverseProxy, stream, opts.protocol);
 
   const timeoutSec = validTimeoutSec(channel.timeoutSec);
   return withTimeout(timeoutSec, opts.signal, '副 API 请求', async signal => {
@@ -201,75 +444,509 @@ async function requestCompletionAtUrl(
 
     if (!resp.ok) {
       const text = await resp.text().catch(() => '');
-      throw new ApiError(`副 API 请求失败 (${resp.status}): ${text.slice(0, 300)}`, resp.status);
+      const { message, status } = extractHttpError(text, resp.status);
+      throw new ApiError(`副 API 请求失败 (${resp.status}): ${message}`, status);
     }
 
-    // 流式:按 SSE 增量拼接;非流式:直接解析 JSON。
     if (stream) {
-      const content = await readSseContent(resp);
-      if (!content) throw new ApiError('副 API 返回空内容');
-      return content;
+      const result = await readSseResult(resp);
+      if (!result.content && !result.toolCalls.length) throw new ApiError('副 API 返回空内容');
+      return result;
     }
 
     const data = await resp.json();
-    if (data?.error) {
-      throw new ApiError(data.error.message || '副 API 返回错误');
+    const errInfo = extractEnvelopeError(data);
+    if (errInfo) {
+      throw new ApiError(errInfo.message || '副 API 返回错误', errInfo.status);
     }
 
-    const content = extractContent(data);
-    if (!content) throw new ApiError('副 API 返回空内容');
-    return content;
+    const result = extractCompletionResult(data);
+    if (!result.content && !result.toolCalls.length) throw new ApiError('副 API 返回空内容');
+    return result;
   });
 }
 
-/**
- * 读取 SSE 流(text/event-stream),拼接 delta.content。
- * ST 的 generate 端点在 stream=true 时透传上游 SSE:每行 `data: {json}`,以 `data: [DONE]` 结束。
- */
-async function readSseContent(resp: Response): Promise<string> {
-  const reader = resp.body?.getReader();
-  if (!reader) {
-    // 无法流式读取(理论上不会):退回当作整体 JSON 处理
-    const data = await resp.json().catch(() => null);
-    return data ? extractContent(data) : '';
-  }
-  const decoder = new TextDecoder();
-  let buf = '';
-  let out = '';
-  for (; ;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    // 按行解析,保留最后一段不完整的行到下次
-    const lines = buf.split('\n');
-    buf = lines.pop() ?? '';
-    for (const line of lines) {
-      const t = line.trim();
-      if (!t || !t.startsWith('data:')) continue;
-      const payload = t.slice(5).trim();
-      if (payload === '[DONE]') continue;
-      try {
-        const json = JSON.parse(payload);
-        if (json?.error) throw new ApiError(json.error.message || '副 API 返回错误');
-        const delta = json?.choices?.[0]?.delta?.content ?? json?.choices?.[0]?.message?.content ?? json?.choices?.[0]?.text;
-        if (typeof delta === 'string') out += delta;
-      } catch (e) {
-        if (e instanceof ApiError) throw e;
-        // 单行解析失败忽略(可能是注释行/心跳)
-      }
-    }
-  }
-  return out.trim();
+export interface UpstreamErrorInfo {
+  message: string;
+  status?: number;
 }
 
-/** 从标准 OpenAI 响应体提取文本 */
-function extractContent(data: any): string {
-  return (
-    data?.choices?.[0]?.message?.content ??
-    data?.choices?.[0]?.text ??
-    data?.content ??
-    ''
-  ).trim();
+function parseHttpStatus(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 400 && value <= 599) {
+    return value;
+  }
+  if (typeof value === 'string' && /^[45]\d\d$/.test(value.trim())) {
+    return Number(value.trim());
+  }
+  return undefined;
+}
+
+function extractRawMetadataDetail(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const nested = extractEnvelopeError(JSON.parse(trimmed));
+      if (nested?.message) return nested.message;
+    } catch {}
+  }
+  return trimmed;
+}
+
+function formatBoundedErrorMessage(base: string, extras: string[], maxLen = 300): string {
+  if (!extras.length) return base.slice(0, maxLen);
+  const suffix = extras.join(' ');
+  if (base.length + 1 + suffix.length <= maxLen) return `${base} ${suffix}`;
+  if (suffix.length >= maxLen) return suffix.slice(0, maxLen);
+  const headBudget = maxLen - suffix.length - 1;
+  if (headBudget <= 0) return suffix.slice(0, maxLen);
+  return `${base.slice(0, headBudget).trimEnd()} ${suffix}`;
+}
+
+export function upstreamErrorMessage(err: unknown, fallbackMessage?: unknown): string {
+  if (!err) return '';
+  if (typeof err === 'boolean') {
+    return typeof fallbackMessage === 'string' ? fallbackMessage.trim().slice(0, 300) : '';
+  }
+  if (typeof err === 'string') return err.slice(0, 300);
+  if (typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.message === 'string' && rec.message.trim()) {
+      const base = rec.message.trim();
+      const lower = base.toLowerCase();
+      const extras: string[] = [];
+      for (const field of ['param', 'code', 'type'] as const) {
+        const val = typeof rec[field] === 'string' ? rec[field].trim() : '';
+        if (val && !lower.includes(val.toLowerCase())) extras.push(`${field}=${val}`);
+      }
+      const metadata = rec.metadata && typeof rec.metadata === 'object' ? (rec.metadata as Record<string, unknown>) : undefined;
+      const rawDetail = extractRawMetadataDetail(metadata?.raw);
+      if (rawDetail && !lower.includes(rawDetail.toLowerCase())) {
+        extras.push(rawDetail);
+      }
+      return formatBoundedErrorMessage(base, extras, 300);
+    }
+    try {
+      return JSON.stringify(err).slice(0, 300);
+    } catch {
+      return '';
+    }
+  }
+  return String(err).slice(0, 300);
+}
+
+export function extractEnvelopeError(data: unknown): UpstreamErrorInfo | null {
+  if (Array.isArray(data)) {
+    for (const entry of data) {
+      const nested = extractEnvelopeError(entry);
+      if (nested) return nested;
+    }
+    return null;
+  }
+  if (!data || typeof data !== 'object') return null;
+  const rec = data as Record<string, unknown>;
+  if (!rec.error) return null;
+  const errObj = rec.error && typeof rec.error === 'object' ? (rec.error as Record<string, unknown>) : undefined;
+  const status =
+    parseHttpStatus(errObj?.code) ??
+    parseHttpStatus(errObj?.status) ??
+    parseHttpStatus(rec.status) ??
+    parseHttpStatus(rec.code);
+  return {
+    message: upstreamErrorMessage(rec.error, rec.message),
+    ...(status !== undefined ? { status } : {}),
+  };
+}
+
+export function extractHttpError(rawText: string, httpStatus: number): { message: string; status: number } {
+  const trimmed = rawText.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const info = extractEnvelopeError(JSON.parse(trimmed));
+      if (info) {
+        const status = PROTOCOL_REJECT_STATUSES.has(httpStatus) && info.status !== undefined ? info.status : httpStatus;
+        return { message: info.message || rawText.slice(0, 300), status };
+      }
+    } catch {}
+  }
+  return { message: rawText.slice(0, 300), status: httpStatus };
+}
+
+function assignUniqueToolCallIds(
+  entries: Array<{ rawId: string; name: string; arguments: string }>,
+): ToolCall[] {
+  const used = new Set<string>();
+  for (const e of entries) {
+    if (e.rawId) used.add(e.rawId);
+  }
+  let seq = 0;
+  const nextFallbackId = (): string => {
+    while (used.has(`call_${seq}`)) seq += 1;
+    const id = `call_${seq}`;
+    seq += 1;
+    used.add(id);
+    return id;
+  };
+  const claimed = new Set<string>();
+  return entries.map(e => {
+    let id: string;
+    if (e.rawId && !claimed.has(e.rawId)) {
+      id = e.rawId;
+      claimed.add(id);
+    } else {
+      id = nextFallbackId();
+    }
+    return {
+      id,
+      type: 'function',
+      function: { name: e.name, arguments: e.arguments },
+    };
+  });
+}
+
+function normalizeToolCalls(raw: unknown): ToolCall[] {
+  if (!Array.isArray(raw)) return [];
+  const entries: Array<{ rawId: string; name: string; arguments: string }> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const fn = rec.function;
+    if (!fn || typeof fn !== 'object') continue;
+    const fnRec = fn as Record<string, unknown>;
+    const name = typeof fnRec.name === 'string' ? fnRec.name.trim() : '';
+    if (!name) continue;
+    const rawArgs = fnRec.arguments;
+    const args =
+      typeof rawArgs === 'string'
+        ? rawArgs
+        : rawArgs !== undefined && rawArgs !== null
+          ? JSON.stringify(rawArgs)
+          : '{}';
+    const rawId = typeof rec.id === 'string' ? rec.id.trim() : '';
+    entries.push({ rawId, name, arguments: args });
+  }
+  return assignUniqueToolCallIds(entries);
+}
+
+interface SseToolSlot {
+  wireIndex: number;
+  order: number;
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+function isCompleteJsonObject(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return Boolean(parsed) && typeof parsed === 'object' && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+function extractNonSseJsonResult(data: unknown): CompletionResult {
+  const errInfo = extractEnvelopeError(data);
+  if (errInfo) {
+    throw new ApiError(errInfo.message || '副 API 返回错误', errInfo.status);
+  }
+  return extractCompletionResult(data);
+}
+
+function createSseAccumulator() {
+  let nonSseRaw = '';
+  let sawSseData = false;
+  let pendingDataLines: string[] = [];
+  let out = '';
+  let fallbackContent = '';
+  let finishReason: string | undefined;
+  const slots: SseToolSlot[] = [];
+  const slotByIndex = new Map<number, number>();
+  const slotById = new Map<string, number>();
+  const lastSlotByArrIdx = new Map<number, number>();
+  let lastActiveSlot = -1;
+  let fallbackToolCalls: ToolCall[] = [];
+
+  const allocSlot = (wireIndex: number): number => {
+    const pos = slots.length;
+    slots.push({ wireIndex, order: pos, id: '', name: '', arguments: '' });
+    return pos;
+  };
+
+  const startsNewCallOnSlot = (
+    existing: SseToolSlot,
+    incomingId: string,
+    incomingName: string,
+    incomingArgsIsObject: boolean,
+    incomingArgsStr: string,
+  ): boolean => {
+    if (incomingId && existing.id && existing.id !== incomingId) {
+      return true;
+    }
+    const trimmedIn = incomingName.trim();
+    const trimmedEx = existing.name.trim();
+    if (trimmedIn && trimmedEx && existing.arguments.length > 0) {
+      if (trimmedIn !== trimmedEx) return true;
+      if (incomingArgsIsObject) return true;
+      if (incomingArgsStr.trimStart().startsWith('{') && isCompleteJsonObject(existing.arguments)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const consumeJsonPayload = (payload: string): boolean => {
+    let json: unknown;
+    try {
+      json = JSON.parse(payload);
+    } catch {
+      return false;
+    }
+    const errInfo = extractEnvelopeError(json);
+    if (errInfo) throw new ApiError(errInfo.message || '副 API 返回错误', errInfo.status);
+
+    const rec = json && typeof json === 'object' && !Array.isArray(json) ? (json as Record<string, unknown>) : undefined;
+    const choices = Array.isArray(rec?.choices) ? rec.choices : [];
+    const choice = choices[0] && typeof choices[0] === 'object' ? (choices[0] as Record<string, unknown>) : undefined;
+    if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+      finishReason = choice.finish_reason;
+    }
+    const delta = choice?.delta && typeof choice.delta === 'object' ? (choice.delta as Record<string, unknown>) : undefined;
+    if (delta) {
+      const piece = textOf(delta.content);
+      if (piece) out += piece;
+    } else {
+      const textPiece = textOf(choice?.text);
+      if (textPiece) out += textPiece;
+    }
+    const msg = choice?.message && typeof choice.message === 'object' ? (choice.message as Record<string, unknown>) : undefined;
+    if (msg && 'content' in msg) {
+      const msgPiece = textOf(msg.content);
+      if (msgPiece.trim()) fallbackContent = msgPiece;
+    }
+
+    const deltaTools = delta?.tool_calls;
+    if (Array.isArray(deltaTools)) {
+      for (let arrIdx = 0; arrIdx < deltaTools.length; arrIdx++) {
+        const tc = deltaTools[arrIdx];
+        if (!tc || typeof tc !== 'object') continue;
+        const tcRec = tc as Record<string, unknown>;
+        const incomingId = typeof tcRec.id === 'string' ? tcRec.id.trim() : '';
+        const wireIndex =
+          typeof tcRec.index === 'number' && Number.isInteger(tcRec.index) && tcRec.index >= 0 ? tcRec.index : undefined;
+        const fn = tcRec.function && typeof tcRec.function === 'object'
+          ? (tcRec.function as Record<string, unknown>)
+          : undefined;
+        const incomingName = typeof fn?.name === 'string' ? fn.name.trim() : '';
+        const incomingArgsIsObject = Boolean(fn && fn.arguments !== undefined && fn.arguments !== null && typeof fn.arguments !== 'string');
+        const incomingArgsStr = typeof fn?.arguments === 'string' ? fn.arguments : '';
+
+        let slotPos: number;
+        if (wireIndex !== undefined) {
+          const existingPos = slotByIndex.get(wireIndex);
+          if (
+            existingPos !== undefined &&
+            !startsNewCallOnSlot(slots[existingPos], incomingId, incomingName, incomingArgsIsObject, incomingArgsStr)
+          ) {
+            slotPos = existingPos;
+          } else {
+            slotPos = allocSlot(wireIndex);
+            slotByIndex.set(wireIndex, slotPos);
+          }
+        } else {
+          const existingById = incomingId ? slotById.get(incomingId) : undefined;
+          const existingByArr = lastSlotByArrIdx.get(arrIdx);
+          if (existingById !== undefined) {
+            slotPos = startsNewCallOnSlot(
+              slots[existingById],
+              incomingId,
+              incomingName,
+              incomingArgsIsObject,
+              incomingArgsStr,
+            )
+              ? allocSlot(slots.length)
+              : existingById;
+          } else if (incomingId) {
+            slotPos = allocSlot(slots.length);
+          } else if (deltaTools.length === 1 && lastActiveSlot >= 0) {
+            slotPos = startsNewCallOnSlot(
+              slots[lastActiveSlot],
+              incomingId,
+              incomingName,
+              incomingArgsIsObject,
+              incomingArgsStr,
+            )
+              ? allocSlot(slots.length)
+              : lastActiveSlot;
+          } else if (existingByArr !== undefined) {
+            slotPos = startsNewCallOnSlot(
+              slots[existingByArr],
+              incomingId,
+              incomingName,
+              incomingArgsIsObject,
+              incomingArgsStr,
+            )
+              ? allocSlot(slots.length)
+              : existingByArr;
+          } else {
+            slotPos = allocSlot(arrIdx);
+          }
+        }
+
+        const slot = slots[slotPos];
+        if (incomingId) {
+          if (!slot.id) slot.id = incomingId;
+          slotById.set(incomingId, slotPos);
+        }
+        lastSlotByArrIdx.set(arrIdx, slotPos);
+        lastActiveSlot = slotPos;
+
+        if (fn) {
+          if (incomingName) {
+            if (!slot.name) slot.name = incomingName;
+            else if (incomingName !== slot.name) slot.name += incomingName;
+          }
+          if (typeof fn.arguments === 'string') {
+            slot.arguments += fn.arguments;
+          } else if (fn.arguments !== undefined && fn.arguments !== null) {
+            slot.arguments += JSON.stringify(fn.arguments);
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(msg?.tool_calls) && msg.tool_calls.length > 0) {
+      fallbackToolCalls = normalizeToolCalls(msg.tool_calls);
+    }
+    return true;
+  };
+
+  const flushPending = () => {
+    if (!pendingDataLines.length) return;
+    const joined = pendingDataLines.join('\n');
+    pendingDataLines = [];
+    consumeJsonPayload(joined);
+  };
+
+  const processLine = (rawLine: string) => {
+    const t = rawLine.trim();
+    if (!t) {
+      flushPending();
+      return;
+    }
+    if (!t.startsWith('data:')) {
+      if (!sawSseData && nonSseRaw.length < 1_000_000) nonSseRaw += `${t}\n`;
+      return;
+    }
+    sawSseData = true;
+    const payload = t.slice(5).trim();
+    if (payload === '[DONE]') {
+      flushPending();
+      return;
+    }
+    if (pendingDataLines.length === 0) {
+      if (consumeJsonPayload(payload)) return;
+      if (payload.startsWith('{') || payload.startsWith('[')) {
+        pendingDataLines.push(payload);
+      }
+      return;
+    }
+    pendingDataLines.push(payload);
+    if (consumeJsonPayload(pendingDataLines.join('\n'))) {
+      pendingDataLines = [];
+    }
+  };
+
+  const finalize = (): CompletionResult => {
+    flushPending();
+    const trimmedNonSse = nonSseRaw.trim();
+    if (!sawSseData && (trimmedNonSse.startsWith('{') || trimmedNonSse.startsWith('['))) {
+      try {
+        return extractNonSseJsonResult(JSON.parse(trimmedNonSse));
+      } catch (e) {
+        if (e instanceof ApiError) throw e;
+      }
+    }
+    const orderedEntries = slots
+      .slice()
+      .sort((a, b) => a.wireIndex - b.wireIndex || a.order - b.order)
+      .map(slot => ({ rawId: slot.id.trim(), name: slot.name.trim(), arguments: slot.arguments }))
+      .filter(slot => Boolean(slot.name));
+    const deltaToolCalls = assignUniqueToolCallIds(orderedEntries);
+    return {
+      content: out.trim() || fallbackContent.trim(),
+      toolCalls: deltaToolCalls.length > 0 ? deltaToolCalls : fallbackToolCalls,
+      ...(finishReason ? { finishReason } : {}),
+    };
+  };
+
+  return { processLine, finalize };
+}
+
+/**
+ * ST 的 generate 端点在 stream=true 时透传上游 SSE:每行 `data: {json}`,以 `data: [DONE]` 结束。
+ */
+async function readSseResult(resp: Response): Promise<CompletionResult> {
+  const contentType = (resp.headers?.get?.('content-type') ?? '').toLowerCase();
+  if (contentType.includes('application/json') || !resp.body) {
+    const text = await resp.text().catch(() => '');
+    const trimmed = text.trim();
+    if (!trimmed) return { content: '', toolCalls: [] };
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return extractNonSseJsonResult(JSON.parse(trimmed));
+      } catch (e) {
+        if (e instanceof ApiError) throw e;
+      }
+    }
+    const acc = createSseAccumulator();
+    for (const line of text.split('\n')) acc.processLine(line);
+    return acc.finalize();
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  const acc = createSseAccumulator();
+  let buf = '';
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+      for (const line of lines) acc.processLine(line);
+    }
+    buf += decoder.decode();
+    if (buf.trim()) {
+      for (const line of buf.split('\n')) acc.processLine(line);
+    }
+  } catch (e) {
+    await reader.cancel().catch(() => {});
+    throw e;
+  }
+
+  return acc.finalize();
+}
+
+function extractCompletionResult(data: unknown): CompletionResult {
+  if (!data || typeof data !== 'object') return { content: '', toolCalls: [] };
+  const rec = data as Record<string, unknown>;
+  const choices = Array.isArray(rec.choices) ? rec.choices : [];
+  const first = choices[0] && typeof choices[0] === 'object' ? (choices[0] as Record<string, unknown>) : undefined;
+  const msg = first?.message && typeof first.message === 'object' ? (first.message as Record<string, unknown>) : undefined;
+  const content = (textOf(msg?.content) || textOf(first?.text) || textOf(rec.content)).trim();
+  const toolCalls = normalizeToolCalls(msg?.tool_calls);
+  const finishReason = typeof first?.finish_reason === 'string' && first.finish_reason ? first.finish_reason : undefined;
+  return {
+    content,
+    toolCalls,
+    ...(finishReason ? { finishReason } : {}),
+  };
 }
 
 /** 把可能是 string / content-parts 数组 / 其他类型的值转成文本;非字符串成分一律丢弃。 */
@@ -310,7 +987,7 @@ export function mainApiAvailable(): boolean {
  * ⚠️ 这条路径的请求体由 ST 构造,带不上 `tool_choice: 'none'`,第三方 fetch 拦截器
  * (如防截断脚本)仍可能改写它。摘要/重摘要尽量指派副 API 渠道,走 buildRequestBody 那条路。
  */
-export async function requestViaMainApi(messages: ChatMsg[], _opts: RequestOptions = {}): Promise<string> {
+export async function requestViaMainApi(messages: TextChatMsg[], _opts: SignalOptions = {}): Promise<string> {
   const ctx = getContext();
   if (typeof ctx?.generateRaw !== 'function') {
     throw new ApiError('当前 ST 版本不支持 generateRaw,无法跟随主 API');
@@ -338,7 +1015,7 @@ interface TavernHelperGenerateApi {
     should_stream: boolean;
     should_silence: true;
     should_return_reasoning: true;
-    overrides: { chat_history: { prompts: ChatMsg[]; author_note?: string } };
+    overrides: { chat_history: { prompts: TextChatMsg[]; author_note?: string } };
     custom_api: Record<string, unknown>;
   }): Promise<unknown>;
   stopGenerationById?: (id: string) => boolean;
@@ -894,13 +1571,13 @@ function readPresetReasoningEffort(
   return raw;
 }
 
-export interface PresetRequestOptions extends RequestOptions {
+export interface PresetRequestOptions extends SignalOptions {
   /** 指定 ST 预设名;undefined = 主界面当前预设 */
   presetName?: string;
   /** 指派副渠道时 API 走该渠道;否则跟随主界面 API */
   channel?: ApiChannel | null;
   /** 供世界书关键词扫描的剧情文本;组装后被替换掉,不进最终提示词 */
-  worldInfoScanPrompts?: ChatMsg[];
+  worldInfoScanPrompts?: TextChatMsg[];
   /** 预设提示词定型(即将发出请求)时回调一次 */
   onAssembled?: () => void;
 }
@@ -916,7 +1593,7 @@ export interface PresetRequestOptions extends RequestOptions {
  *    预设前后段(破限、末尾卡 CoT 锁)原样保留;
  * 5. CHAT_COMPLETION_SETTINGS_READY 中清空 assistant_prefill,无 tools 时声明 tool_choice:'none'。
  */
-export async function requestViaPreset(messages: ChatMsg[], opts: PresetRequestOptions = {}): Promise<string> {
+export async function requestViaPreset(messages: TextChatMsg[], opts: PresetRequestOptions = {}): Promise<string> {
   const helper = getTavernHelperGenerate();
   if (!helper) {
     throw new ApiError('预设模式需要安装并启用「酒馆助手」,或在设置里切回独立组装');
@@ -968,11 +1645,12 @@ export async function requestViaPreset(messages: ChatMsg[], opts: PresetRequestO
 
   // 世界书扫描消息不经过 USER_INPUT 正则;没有扫描文本也放一条空占位,保证任何正则配置下都能认领
   const nonEmptyScanPrompts = (opts.worldInfoScanPrompts ?? []).filter(item => item.content.trim().length > 0);
-  const scanPrompts: ChatMsg[] = nonEmptyScanPrompts.length
-    ? nonEmptyScanPrompts.map(item => ({
-        role: item.role,
-        content: `${wiScanMarker}\n${item.content}\n${wiScanEndMarker}`,
-      }))
+  const scanPrompts: TextChatMsg[] = nonEmptyScanPrompts.length
+    ? nonEmptyScanPrompts.map((item): TextChatMsg =>
+        item.role === 'assistant'
+          ? { role: 'assistant', content: `${wiScanMarker}\n${item.content}\n${wiScanEndMarker}` }
+          : { role: item.role, content: `${wiScanMarker}\n${item.content}\n${wiScanEndMarker}` },
+      )
     : [{ role: 'assistant', content: `${wiScanMarker}${wiScanEndMarker}` }];
 
   type RemovableEventSource = NonNullable<typeof context>['eventSource'] & {
@@ -1142,10 +1820,14 @@ export async function requestViaPreset(messages: ChatMsg[], opts: PresetRequestO
 }
 
 /** 任务消息原样分段保留(不拼成一条巨型 system);空内容消息部分接口会拒收,剔除。 */
-function normalizePresetTailMessages(messages: ChatMsg[]): ChatMsg[] {
+function normalizePresetTailMessages(messages: TextChatMsg[]): TextChatMsg[] {
   const nonEmpty = messages.filter(msg => msg.content.trim().length > 0);
   if (nonEmpty.length === 0) return [{ role: 'user', content: '' }];
-  return nonEmpty.map(msg => ({ role: msg.role, content: msg.content }));
+  return nonEmpty.map((msg): TextChatMsg =>
+    msg.role === 'assistant'
+      ? { role: 'assistant', content: msg.content }
+      : { role: msg.role, content: msg.content },
+  );
 }
 
 /**
@@ -1185,7 +1867,7 @@ function rearrangePresetPromptInPlace(
   requestMarker: string,
   wiScanMarker: string,
   wiScanEndMarker: string,
-  tailMessages: ChatMsg[],
+  tailMessages: TextChatMsg[],
   fallbackStripStaleUserInput = false,
 ): boolean {
   if (!eventData || typeof eventData !== 'object') return false;

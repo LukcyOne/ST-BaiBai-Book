@@ -5,7 +5,7 @@ import BbsSelect from '@/components/BbsSelect.vue';
 import Icon from '@/components/Icon.vue';
 import ModalMask from '@/components/ModalMask.vue';
 import { currentPresetAvailable, fetchModels, listStPresetNames, testChannel } from '@/api/client';
-import { apiSettings, newChannel, resolveVectorModel, sanitizeTagName, type ApiChannel, type PresetMode, type Verbosity } from '@/api/settings';
+import { apiSettings, newChannel, resolveVectorModel, sanitizeTagName, type ApiChannel, type PresetMode, type StructuredOutputMode, type Verbosity } from '@/api/settings';
 import { resolvePresetSelection } from '@/memory/presetMode';
 import { getContext } from '@/st/context';
 import {
@@ -69,6 +69,11 @@ const PRESET_MODE_OPTIONS: { value: PresetMode; label: string }[] = [
   { value: 'independent', label: '独立组装提示词' },
   { value: 'current-preset', label: '使用 ST 当前预设' },
   { value: 'named-preset', label: '使用指定预设' },
+];
+const STRUCTURED_OUTPUT_OPTIONS: { value: StructuredOutputMode; label: string }[] = [
+  { value: 'auto', label: '自动（工具 / JSON）' },
+  { value: 'json', label: '仅 JSON 约束' },
+  { value: 'off', label: '关闭（纯文本提示词）' },
 ];
 /** 有任一任务跟随主 API 时才需要在外面露出主 API 的组装方式 */
 const anyTaskOnMainApi = computed(() => !apiSettings.assignments.summary || !apiSettings.assignments.resummary);
@@ -989,6 +994,13 @@ function exportPublicApiDocument() {
             <span class="bbs-field-label">总结使用</span>
             <BbsSelect v-model="apiSettings.assignments.resummary" :options="channelOptions" class="bbs-assign-select" aria-label="总结使用的渠道" />
           </div>
+          <div class="bbs-assign-row">
+            <span class="bbs-field-label">格式约束</span>
+            <BbsSelect v-model="apiSettings.structuredOutputMode" :options="STRUCTURED_OUTPUT_OPTIONS" class="bbs-assign-select" aria-label="独立副 API 格式约束模式" />
+          </div>
+          <p class="bbs-field-hint">
+            仅对独立副 API 与向量查询重写生效：内置单楼摘要优先按域工具提交，自定义模板/总结/批量/检索重写用 JSON 约束，摘要校验出错时局部修复；端点不支持会自动降级，主 API 与 ST 预设不受影响。
+          </p>
           <!-- 主 API 的组装方式跟在指派下面;副渠道的在各自编辑窗口里设 -->
           <template v-if="anyTaskOnMainApi">
             <div class="bbs-assign-row">

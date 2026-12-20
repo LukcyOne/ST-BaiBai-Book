@@ -1,4 +1,4 @@
-import type { ChatMsg } from '@/api/client';
+import type { TextChatMsg } from '@/api/client';
 import {
   bindPresetAssemblyGuards,
   currentPresetAvailable,
@@ -14,10 +14,16 @@ import { getContext, getCheckWorldInfo, getEjsTemplate, setMessageText } from '@
 import { toast } from '@/st/toast';
 import { addSummary, classifyNpcPresence, deriveMemory, finalizeDelta, fmtVarOpsInline, getLeaf, invalidateSummaryAncestors, itemChangesOf, leafValid, makeLeafId, pruneBrokenComps, syncItemLogFromMessage } from './apply';
 import { selectKnowledgeForSummary } from './knowledge';
-import { extractJsonObject } from './json';
 import { clearInjection, refreshInjection, renderHistoryNodes, selectHistoryNodesBefore } from './inject';
-import { buildBatchSummaryPrompt, buildBatchThinking, buildCharCardSystem, buildPersonaSystem, buildResummaryPrompt, buildSummaryPrompt, buildSummaryThinking, buildWorldInfoSystem, fmtItemLogInline, JAILBREAK_PROMPT, PRESET_TASK_FINAL, PRESET_TASK_SWITCH, RESUMMARY_THINKING_CHECKLIST, selectRecentResolvedPlans } from './prompts';
+import { buildBatchSummaryPrompt, buildBatchThinking, buildCharCardSystem, buildPersonaSystem, buildResummaryPrompt, buildSummaryPrompt, buildSummaryThinking, buildWorldInfoSystem, fmtItemLogInline, isBuiltinSummaryPrompt, JAILBREAK_PROMPT, PRESET_TASK_FINAL, PRESET_TASK_SWITCH, RESUMMARY_THINKING_CHECKLIST, selectRecentResolvedPlans } from './prompts';
 import { resolvePresetSelection } from './presetMode';
+import {
+  runStructuredBatchSummary,
+  runStructuredResummary,
+  runStructuredSummary,
+  type StructuredSendOptions,
+  type StructuredSender,
+} from './structuredRunner';
 import { clampToTimeTags, cleanBody, parseTimeRange, syncTimeTagRegex, writeItemLogTag, writeVarLogTag } from './timeTag';
 import { renderSourceHints, type SourceExcerpt } from './sourceHints';
 import { memory, recomputeDerived, scheduleLeafFlush } from './store';
@@ -161,13 +167,14 @@ function buildScanText(chat: STMessage[], targets: number[], name1: string, name
 }
 
 /** 同 buildScanText,保留楼层角色;预设模式交给酒馆助手按主聊同款规则激活世界书。 */
-function buildScanPrompts(chat: STMessage[], targets: number[], name1: string, name2: string): ChatMsg[] {
-  const out: ChatMsg[] = [];
+function buildScanPrompts(chat: STMessage[], targets: number[], name1: string, name2: string): TextChatMsg[] {
+  const out: TextChatMsg[] = [];
   for (const i of targets) {
     const m = chat[i];
     if (!m) continue;
     const who = m.is_user ? name1 || 'User' : m.name || name2 || 'Char';
-    out.push({ role: m.is_user ? 'user' : 'assistant', content: `${who}: ${clampToTimeTags(m.mes)}` });
+    const content = `${who}: ${clampToTimeTags(m.mes)}`;
+    out.push(m.is_user ? { role: 'user', content } : { role: 'assistant', content });
   }
   return out;
 }
@@ -977,19 +984,8 @@ async function syncWindowHiddenState(chat: STMessage[]): Promise<void> {
  *  - 所用 API 设了「使用 ST 预设」→ 经酒馆助手借预设组装(requestViaPreset),API 仍按上两条走。
  * 主 API 也不可用(ST 无 generateRaw)时返回 error,调用方据此早退并写 lastError。
  */
-interface SendOptions {
-  /** 预设模式:供世界书关键词扫描的剧情楼层 */
-  worldInfoScanPrompts?: ChatMsg[];
-  /** 预设模式:提示词定型、即将发请求时回调 */
-  onAssembled?: () => void;
-}
-
-interface Sender {
-  send: (messages: ChatMsg[], opts?: SendOptions) => Promise<string>;
-  label: string;
-  /** 借 ST 预设组装:破限/角色卡/人设/世界书由预设提供,任务消息只放本插件自己的部分 */
-  preset: boolean;
-}
+type SendOptions = StructuredSendOptions;
+type Sender = StructuredSender;
 
 function resolveSender(task: TaskType): Sender | { error: string } {
   const selection = resolvePresetSelection(task);
@@ -1005,57 +1001,32 @@ function resolveSender(task: TaskType): Sender | { error: string } {
     const apiLabel = channel ? `渠道「${channel.name}」(${channel.model})` : '主 API(主界面当前在用)';
     const presetLabel = presetName === undefined ? 'ST 当前预设' : `ST 预设「${presetName}」`;
     return {
+      kind: 'preset',
       send: (messages, opts) => requestViaPreset(messages, { ...opts, presetName, channel }),
       label: `${apiLabel} · ${presetLabel}`,
-      preset: true,
     };
   }
   if (channel) {
     return {
+      kind: 'secondary',
       send: messages => requestCompletion(channel, messages),
       label: `渠道「${channel.name}」(${channel.model})`,
-      preset: false,
+      channel,
     };
   }
   if (!mainApiAvailable()) {
     return { error: '未指派副 API 渠道,且当前主 API 不可用(请填好主 API 后重试,或为本任务单独指派渠道)' };
   }
-  return { send: messages => requestViaMainApi(messages), label: '主 API(主界面当前在用)', preset: false };
+  return { kind: 'main', send: messages => requestViaMainApi(messages), label: '主 API(主界面当前在用)' };
 }
 
 /** 预设模式的任务消息:切换头 + 本插件任务正文 + 收尾指令(破限/设定类交给预设,不重复附加)。 */
-function presetTaskMessages(body: ChatMsg[]): ChatMsg[] {
+function presetTaskMessages(body: TextChatMsg[]): TextChatMsg[] {
   return [
     { role: 'system', content: PRESET_TASK_SWITCH },
     ...body,
     { role: 'user', content: PRESET_TASK_FINAL },
   ];
-}
-
-/**
- * 发请求并解析,失败自动重试。失败 = 请求抛错 或 解析函数抛错(JSON 无效/缺字段)。
- * 最多重试 apiSettings.summaryMaxRetries 次(默认 1),即「首试 + N 次重试」共 N+1 次尝试。
- * 全部失败则抛出最后一次的错误,由调用方写 lastError。
- */
-async function sendAndParse<T>(
-  send: Sender['send'],
-  messages: ChatMsg[],
-  parse: (raw: string) => T,
-  sendOpts?: SendOptions,
-): Promise<T> {
-  const maxRetries = Math.max(0, apiSettings.summaryMaxRetries | 0);
-  let lastErr: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return parse(await send(messages, sendOpts));
-    } catch (e) {
-      lastErr = e;
-      if (attempt < maxRetries) {
-        console.log(`[柏宝书] 第 ${attempt + 1} 次尝试失败,重试:`, e instanceof Error ? e.message : String(e));
-      }
-    }
-  }
-  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
 /**
@@ -1212,9 +1183,9 @@ async function summarizeFloorWork(
   const history = renderHistoryNodes(selectHistoryNodesBefore(memory.summaries, chat, beforeIndex));
 
   // 预设模式:世界书/角色卡/人设由预设按主聊同款规则提供,这里不再取
-  const worldInfo = sender.preset ? '' : await fetchWorldInfo(chat, targets, ctx.name1, ctx.name2);
-  const charCard = sender.preset ? '' : fetchCharCard();
-  const persona = sender.preset ? '' : fetchUserPersona();
+  const worldInfo = sender.kind === 'preset' ? '' : await fetchWorldInfo(chat, targets, ctx.name1, ctx.name2);
+  const charCard = sender.kind === 'preset' ? '' : fetchCharCard();
+  const persona = sender.kind === 'preset' ? '' : fetchUserPersona();
 
   const openPlansOrdered = stateBefore.plans.filter(p => p.status === 'open');
   // 了解清单只给相关角色(主要/在场/本轮正文点名),省 token;顺序即提示词里的 k1/k2…
@@ -1228,6 +1199,15 @@ async function summarizeFloorWork(
           .map(n => n.name),
       )
     : undefined;
+  const varsMeaning = (['global', 'char', 'chat'] as const)
+    .map(t => memory.varTemplates[t].meaning.trim())
+    .filter(Boolean)
+    .join('\n\n');
+  const varsRule = (['global', 'char', 'chat'] as const)
+    .map(t => memory.varTemplates[t].rule.trim())
+    .filter(Boolean)
+    .join('\n\n');
+  const hasVars = Object.keys(stateBefore.vars).length > 0 || varsMeaning.length > 0 || varsRule.length > 0;
   const prompt = buildSummaryPrompt({
     user: ctx.name1,
     char: ctx.name2,
@@ -1251,13 +1231,13 @@ async function summarizeFloorWork(
     hasTimeTags,
     // 自定义变量:当前状态取本楼之前(不泄漏未来);含义+规则各合并三层(副API两段都要)
     varsState: stateBefore.vars,
-    varsMeaning: (['global', 'char', 'chat'] as const).map(t => memory.varTemplates[t].meaning.trim()).filter(Boolean).join('\n\n'),
-    varsRule: (['global', 'char', 'chat'] as const).map(t => memory.varTemplates[t].rule.trim()).filter(Boolean).join('\n\n'),
+    varsMeaning,
+    varsRule,
   });
 
   const checklist = buildSummaryThinking(ctx.name1, !!knowledgeShown);
-  let messages: ChatMsg[] = [];
-  const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
+  let messages: TextChatMsg[] = [];
+  const jb = sender.kind === 'preset' ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
   if (jb) messages.push({ role: 'system', content: jb });
   if (charCard) messages.push({ role: 'system', content: buildCharCardSystem(charCard) });
   if (persona) messages.push({ role: 'system', content: buildPersonaSystem(persona) });
@@ -1270,7 +1250,7 @@ async function summarizeFloorWork(
   );
   // 预设模式下「请求已发起」以提示词定型为准(组装期间还要排队、改写全局状态)
   let sendOpts: SendOptions | undefined;
-  if (sender.preset) {
+  if (sender.kind === 'preset') {
     messages = presetTaskMessages(messages);
     sendOpts = {
       worldInfoScanPrompts: buildScanPrompts(chat, targets, ctx.name1, ctx.name2),
@@ -1279,15 +1259,18 @@ async function summarizeFloorWork(
   } else {
     options.onRequestStart?.();
   }
-  const delta = await sendAndParse(sender.send, messages, raw => {
-    console.log('[柏宝书] 摘要原始返回(未清洗):\n', raw);
-    const d = extractJsonObject<SummaryDelta>(raw);
-    const summary = llmString(d?.summary);
-    if (!d || !summary) {
-      throw new Error(raw.trim() ? '摘要失败:AI道歉或掉格式' : '摘要失败:AI空回');
-    }
-    return { ...d, summary } as SummaryDelta & { summary: string };
-  }, sendOpts);
+  const delta = await runStructuredSummary(sender, messages, {
+    validationCtx: {
+      hasTimeTags,
+      openPlanCount: openPlansOrdered.length,
+      lifeDetailCount: stateBefore.lifeDetails.length,
+      knowledgeCount: knowledgeShown?.length ?? 0,
+      includeKnowledge: !!knowledgeShown,
+      includeVars: hasVars,
+    },
+    useToolsAllowed: isBuiltinSummaryPrompt(),
+    sendOpts,
+  });
 
   applyLeafForFloor(chat, aiFloor, delta, stateBefore, options.replaceLeaf, knowledgeShown);
   engineState.lastRunAt = Date.now();
@@ -1411,9 +1394,9 @@ async function summarizeBatchWork(
   const content = segments.join('\n\n');
 
   // 世界书按整块合并正文激活一次(省去逐楼激活);预设模式交给预设
-  const worldInfo = sender.preset ? '' : await fetchWorldInfo(chat, allTargets, ctx.name1, ctx.name2);
-  const charCard = sender.preset ? '' : fetchCharCard();
-  const persona = sender.preset ? '' : fetchUserPersona();
+  const worldInfo = sender.kind === 'preset' ? '' : await fetchWorldInfo(chat, allTargets, ctx.name1, ctx.name2);
+  const charCard = sender.kind === 'preset' ? '' : fetchCharCard();
+  const persona = sender.kind === 'preset' ? '' : fetchUserPersona();
 
   const prompt = buildBatchSummaryPrompt({
     user: ctx.name1,
@@ -1426,8 +1409,8 @@ async function summarizeBatchWork(
   });
 
   const checklist = buildBatchThinking(block.length);
-  let messages: ChatMsg[] = [];
-  const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
+  let messages: TextChatMsg[] = [];
+  const jb = sender.kind === 'preset' ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
   if (jb) messages.push({ role: 'system', content: jb });
   if (charCard) messages.push({ role: 'system', content: buildCharCardSystem(charCard) });
   if (persona) messages.push({ role: 'system', content: buildPersonaSystem(persona) });
@@ -1438,32 +1421,12 @@ async function summarizeBatchWork(
     { role: 'system', content: checklist },
   );
   let sendOpts: SendOptions | undefined;
-  if (sender.preset) {
+  if (sender.kind === 'preset') {
     messages = presetTaskMessages(messages);
     sendOpts = { worldInfoScanPrompts: buildScanPrompts(chat, allTargets, ctx.name1, ctx.name2) };
   }
 
-  // 解析 { floors: [...] };校验长度等于块楼数(缺楼/多楼都算失败,触发重试/回退)
-  const list = await sendAndParse(sender.send, messages, raw => {
-    console.log('[柏宝书] 批量摘要原始返回(未清洗):\n', raw);
-    const d = extractJsonObject<{ floors?: SummaryDelta[] }>(raw);
-    const floors = d?.floors;
-    if (!Array.isArray(floors) || !floors.length) {
-      throw new Error(raw.trim() ? '批量摘要失败:AI道歉或掉格式' : '批量摘要失败:AI空回');
-    }
-    if (floors.length !== block.length) {
-      throw new Error(`批量摘要失败:返回 ${floors.length} 楼,期望 ${block.length} 楼`);
-    }
-    const cleaned = floors.map(f => {
-      if (!f || typeof f !== 'object') return null;
-      const summary = llmString(f.summary);
-      return summary ? { ...f, summary } : null;
-    });
-    if (cleaned.some(f => !f)) {
-      throw new Error('批量摘要失败:有楼层缺 summary');
-    }
-    return cleaned as Array<SummaryDelta & { summary: string }>;
-  }, sendOpts);
+  const list = await runStructuredBatchSummary(sender, messages, block.length, { sendOpts });
 
   // 逐楼落叶(块内顺序,严格按 block 升序)。批量只取 summary + 起止时间:
   // 显式剥掉 items/plans/location —— 这些跨多楼难保顺序正确(易致计划/时间错乱),
@@ -1690,8 +1653,8 @@ export async function checkResummary(): Promise<number> {
     const prompt = buildResummaryPrompt({ user: ctx.name1, char: ctx.name2, content, level: level + 1 });
 
     try {
-      const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
-      let messages: ChatMsg[] = [];
+      const jb = sender.kind === 'preset' ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
+      let messages: TextChatMsg[] = [];
       if (jb) messages.push({ role: 'system', content: jb });
       // 自定义模板已自带全部补充段时 system 为空;空内容消息部分接口会拒收
       if (prompt.system) messages.push({ role: 'system', content: prompt.system });
@@ -1699,19 +1662,8 @@ export async function checkResummary(): Promise<number> {
         { role: 'user', content: prompt.user + hints },
         { role: 'system', content: RESUMMARY_THINKING_CHECKLIST },
       );
-      if (sender.preset) messages = presetTaskMessages(messages);
-      // 发请求 + 解析,失败按设置重试(请求报错或 JSON 无效/缺 summary 都算失败)
-      const delta = await sendAndParse(sender.send, messages, raw => {
-        console.log('[柏宝书] 总结原始返回(未清洗):\n', raw);
-        const d = extractJsonObject<{ summary?: string }>(raw);
-        const summary = llmString(d?.summary);
-        if (!summary) {
-          // 输出层级 level+1:为 1 是普通总结,≥2 是二次总结;有文本=掉格式,空白=空回
-          const what = level + 1 === 1 ? '总结' : '二次总结';
-          throw new Error(raw.trim() ? `${what}失败:AI道歉或掉格式` : `${what}失败:AI空回`);
-        }
-        return { summary };
-      });
+      if (sender.kind === 'preset') messages = presetTaskMessages(messages);
+      const delta = await runStructuredResummary(sender, messages, { level: level + 1, logLabel: '总结' });
 
       // 生成上层节点收纳这批(**不删 batch**),时间戳取批内最新,排在它们之后
       const newCreatedAt = Math.max(...batch.map(s => s.createdAt)) + 1;
@@ -1853,8 +1805,8 @@ export async function summarizeSelected(nodeIds: string[]): Promise<{ made: numb
   engineState.running = true;
   engineState.lastError = '';
   try {
-    const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
-    let messages: ChatMsg[] = [];
+    const jb = sender.kind === 'preset' ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
+    let messages: TextChatMsg[] = [];
     if (jb) messages.push({ role: 'system', content: jb });
     // 同自动压缩:system 可能为空,空消息不发
     if (prompt.system) messages.push({ role: 'system', content: prompt.system });
@@ -1862,17 +1814,8 @@ export async function summarizeSelected(nodeIds: string[]): Promise<{ made: numb
       { role: 'user', content: prompt.user + hints },
       { role: 'system', content: RESUMMARY_THINKING_CHECKLIST },
     );
-    if (sender.preset) messages = presetTaskMessages(messages);
-    const delta = await sendAndParse(sender.send, messages, raw => {
-      console.log('[柏宝书] 强制总结原始返回(未清洗):\n', raw);
-      const d = extractJsonObject<{ summary?: string }>(raw);
-      const summary = llmString(d?.summary);
-      if (!summary) {
-        const what = level === 1 ? '总结' : '二次总结';
-        throw new Error(raw.trim() ? `${what}失败:AI道歉或掉格式` : `${what}失败:AI空回`);
-      }
-      return { summary };
-    });
+    if (sender.kind === 'preset') messages = presetTaskMessages(messages);
+    const delta = await runStructuredResummary(sender, messages, { level, logLabel: '强制总结' });
 
     // 时间范围:picked 已按楼层升序 → 首个有起始的作 start,末个有结束的作 end(同 checkResummary)
     const timeStart = picked.find(s => s.timeStart)?.timeStart;
