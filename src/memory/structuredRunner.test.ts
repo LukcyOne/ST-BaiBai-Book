@@ -1695,6 +1695,135 @@ describe('structuredRunner 与 engine 集成', () => {
     expect(memory.items).toEqual([expect.objectContaining({ name: '黄铜钥匙', qty: 1 })]);
     expect(memory.plans[0]).toMatchObject({ content: '去码头接应', status: 'resolved', outcome: 'done' });
   });
+
+  it('contentFallback 切回 toolCalls 修复时已提交工具整域覆盖失败草稿,不双倍叠加 items/vars/plans.add/scenes,且保留 3 轮与非字符串 summary 兜底', async () => {
+    const seedLeaf: LeafExtra = {
+      id: 'leaf-seed-domain-override',
+      text: '初始状态。',
+      delta: {
+        varOps: [{ op: 'set', path: 'hp', value: 100 }],
+        plans: { add: [{ kind: 'plan', content: '去码头接应' }] },
+      },
+      timeStart: '2026/9/10 09:00',
+      timeEnd: '2026/9/10 09:30',
+      createdAt: 1,
+      swipe: 0,
+      v: 1,
+    };
+
+    settings.apiSettings.summaryMaxRetries = 1;
+    const chat1 = [msg(false, { extra: { bbs_leaf: seedLeaf } }), msg(true), msg(false)];
+    useChat(chat1);
+    const spy1 = vi
+      .spyOn(client, 'requestCompletionResult')
+      .mockResolvedValueOnce({
+        content: JSON.stringify({
+          summary: '在码头拿到补给。',
+          timeStart: '2026/9/10 10:00',
+          timeEnd: '2026/9/10 10:05',
+          items: { add: [{ name: '金币', qty: 10, desc: '战利品' }, { name: '钥匙', qty: 0 }] },
+          scenes: { add: [{ path: ['港', '码头'], desc: '旧描述' }] },
+          plans: { add: [{ kind: 'plan', content: '明天去码头' }] },
+          vars: [{ op: 'add', path: 'hp', delta: 10 }],
+        }),
+        toolCalls: [],
+      })
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_items',
+            type: 'function',
+            function: {
+              name: 'update_items',
+              arguments: JSON.stringify({ add: [{ name: '金币', qty: 5 }, { name: '钥匙', qty: 1 }] }),
+            },
+          },
+          {
+            id: 'tc_scenes',
+            type: 'function',
+            function: { name: 'update_scenes', arguments: JSON.stringify({ add: [{ path: ['港', '码头'], desc: '新描述' }] }) },
+          },
+          {
+            id: 'tc_plans',
+            type: 'function',
+            function: { name: 'update_plans', arguments: JSON.stringify({ add: [{ kind: 'plan', content: '后天去码头' }] }) },
+          },
+          {
+            id: 'tc_vars',
+            type: 'function',
+            function: { name: 'update_vars', arguments: JSON.stringify({ ops: [{ op: 'add', path: 'hp', delta: 5 }] }) },
+          },
+        ],
+      });
+
+    await summarizeFloor(2);
+    expect(spy1).toHaveBeenCalledTimes(2);
+    expect(chat1[2].extra?.bbs_leaf?.text).toBe('在码头拿到补给。');
+    expect(memory.items).toEqual([
+      expect.objectContaining({ name: '金币', qty: 5 }),
+      expect.objectContaining({ name: '钥匙', qty: 1 }),
+    ]);
+    expect(memory.scenes.find(s => s.name === '码头')?.desc).toBe('新描述');
+    expect(memory.plans.filter(p => p.status === 'open').map(p => p.content)).toEqual(['去码头接应', '后天去码头']);
+    expect(memory.vars.hp).toBe(105);
+    spy1.mockRestore();
+
+    settings.apiSettings.summaryMaxRetries = 2;
+    const chat2 = [msg(true), msg(false)];
+    useChat(chat2);
+    const spy2 = vi
+      .spyOn(client, 'requestCompletionResult')
+      .mockResolvedValueOnce({
+        content: JSON.stringify({
+          summary: '三轮初稿。',
+          timeStart: 't1',
+          timeEnd: 't2',
+          items: { add: [{ name: '钥匙', qty: 0 }] },
+        }),
+        toolCalls: [],
+      })
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          { id: 'tc_bad', type: 'function', function: { name: 'update_items', arguments: JSON.stringify({ add: [{ name: '钥匙', qty: -1 }] }) } },
+        ],
+      })
+      .mockResolvedValueOnce({
+        content: JSON.stringify({ items: { add: [{ name: '钥匙', qty: 1 }] } }),
+        toolCalls: [],
+      });
+
+    await summarizeFloor(1);
+    expect(spy2).toHaveBeenCalledTimes(3);
+    expect(chat2[1].extra?.bbs_leaf?.text).toBe('三轮初稿。');
+    expect(memory.items).toEqual([expect.objectContaining({ name: '钥匙', qty: 1 })]);
+    spy2.mockRestore();
+
+    settings.apiSettings.summaryMaxRetries = 1;
+    const chat3 = [msg(true), msg(false)];
+    useChat(chat3);
+    const spy3 = vi
+      .spyOn(client, 'requestCompletionResult')
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          {
+            id: 'tc_sum_partial',
+            type: 'function',
+            function: { name: 'record_summary', arguments: JSON.stringify({ summary: '首轮部分摘要。' }) },
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        content: JSON.stringify({ summary: 123, items: { add: [{ name: '长剑', qty: 1 }] } }),
+        toolCalls: [],
+      });
+
+    await summarizeFloor(1);
+    expect(spy3).toHaveBeenCalledTimes(2);
+    expect(chat3[1].extra?.bbs_leaf?.text).toBe('首轮部分摘要。');
+  });
 });
 
 

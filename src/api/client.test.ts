@@ -939,6 +939,45 @@ describe('requestCompletionResult:非标代理与流式边界回归', () => {
     const r3 = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
     expect(r3.content).toBe('{"summary":"from-fallback"}');
   });
+
+  it('HTTP 400 JSON 内嵌 503/401 状态码保留真实状态不触发模糊降级,流式尾部空白 message.content 不覆盖已有正文', async () => {
+    mockStContext();
+    const trailingBlankMsgSse = [
+      `data: ${JSON.stringify({ choices: [{ message: { content: '{"summary":"real"}' } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ message: { content: '   ' }, finish_reason: 'stop' }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json({ error: { message: 'Bad Request', code: 503 } }, { status: 400 }))
+        .mockResolvedValueOnce(Response.json({ error: { message: 'Bad Request', code: 401 } }, { status: 400 }))
+        .mockResolvedValueOnce(new Response(trailingBlankMsgSse)),
+    );
+
+    const captureErr = async () => {
+      try {
+        await requestCompletionResult(channel, [{ role: 'user', content: 'hi' }]);
+        return null;
+      } catch (e) {
+        return e;
+      }
+    };
+
+    const err503 = await captureErr();
+    expect(err503).toBeInstanceOf(ApiError);
+    expect((err503 as ApiError).status).toBe(503);
+    expect(isAmbiguousProxyProtocolError(err503)).toBe(false);
+
+    const err401 = await captureErr();
+    expect(err401).toBeInstanceOf(ApiError);
+    expect((err401 as ApiError).status).toBe(401);
+    expect(isAmbiguousProxyProtocolError(err401)).toBe(false);
+
+    const sseRes = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(sseRes.content).toBe('{"summary":"real"}');
+  });
 });
 
 
