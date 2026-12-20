@@ -178,12 +178,15 @@ export type Verbosity = 'detailed' | 'concise';
 export type StructuredOutputMode = 'auto' | 'json' | 'off';
 
 /**
- * 注入设置:各状态块是否注入**主模型**(生成正文的请求)。
- * 只影响 buildStateInjectionText;副 API 摘要始终看到全量状态、照常记录(防重复记录),不受此影响。
+ * 注入设置:剧情摘要与各状态块是否注入**主模型**(生成正文的请求)。
+ * 剧情摘要(history)控制 buildHistoryInjectionText,独立于「仅注入剧情摘要」模式;
+ * 其余状态块控制 buildStateInjectionText;副 API 摘要始终看到全量状态、照常记录(防重复记录),不受此影响。
  * 依赖关系:NPC 名册的在场分档与物品清单的可达判定都走场景树,
  * 故 scenes 关闭时 npcs/items 实际不注入(界面同步置灰);主角状态自包含,不依赖场景。
  */
 export interface InjectionSections {
+  /** 历史剧情摘要([历史剧情摘要]);关闭后停止向主模型自动注入,摘要/总结/隐藏与公开宏不受影响 */
+  history: boolean;
   /** 眼下局势(sceneFocus 互动局势卡) */
   sceneFocus: boolean;
   /** 主角及主要角色的生活细节(仅控制注入;记录始终开启,无开关——不注入时记多少都不影响正文) */
@@ -227,7 +230,7 @@ export interface ApiSettings {
    * 也不再把物品/变量变动旁注写回正文。已有正文旁注不主动清理。
    */
   summaryOnlyMode: boolean;
-  /** 注入设置:各状态块是否注入主模型(仅摘要模式开启时整组不生效) */
+  /** 注入设置:剧情摘要与各状态块是否注入主模型(仅摘要模式开启时仅状态块不生效,history 独立) */
   injection: InjectionSections;
   /** 保留最近 N 条 AI 消息发全文(滑动窗口);更早的自动摘要并隐藏 */
   keepRecent: number;
@@ -411,7 +414,7 @@ function defaults(): ApiSettings {
     apiPresets: apiPresetsDefaults(),
     autoSummaryEnabled: true,
     summaryOnlyMode: false,
-    injection: { sceneFocus: true, lifeDetails: true, protagonist: true, npcs: true, npcAffinity: true, items: true, scenes: true, knowledge: true },
+    injection: { history: true, sceneFocus: true, lifeDetails: true, protagonist: true, npcs: true, npcAffinity: true, items: true, scenes: true, knowledge: true },
     keepRecent: 3,
     excludedChars: [],
     excludedWorldNames: [],
@@ -481,9 +484,10 @@ function normalize(raw: unknown): ApiSettings {
   // 渲染世界书模板:布尔,缺失(老数据无此键)回退 true(默认开,让动态世界书条目拿到成品)
   merged.renderWorldInfoTemplates =
     typeof merged.renderWorldInfoTemplates === 'boolean' ? merged.renderWorldInfoTemplates : true;
-  // 注入设置:嵌套对象,逐字段兜底(老数据没有 injection 键时全回退 true = 老行为不变)
+  // 注入设置:嵌套对象,逐字段兜底(老数据没有 injection 键或缺字段时全回退 true = 老行为不变)
   const ri = ((raw as Partial<ApiSettings>).injection ?? {}) as Partial<InjectionSections>;
   merged.injection = {
+    history: typeof ri.history === 'boolean' ? ri.history : true,
     sceneFocus: typeof ri.sceneFocus === 'boolean' ? ri.sceneFocus : true,
     lifeDetails: typeof ri.lifeDetails === 'boolean' ? ri.lifeDetails : true,
     protagonist: typeof ri.protagonist === 'boolean' ? ri.protagonist : true,
