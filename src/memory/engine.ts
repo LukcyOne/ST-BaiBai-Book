@@ -1981,7 +1981,6 @@ export function bindEngine(): void {
     () => refreshInjection(),
   );
 
-  // 注入开关(剧情摘要与各状态块)切换后立即刷新持久化的 ST 提示槽,避免下一次生成仍沿用旧槽内容。
   watch(
     () => apiSettings.injection,
     () => refreshInjection(),

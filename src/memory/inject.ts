@@ -272,7 +272,6 @@ export function renderHistoryNodesWithRelative(nodes: ViewNode[], now: string): 
     .join('\n\n');
 }
 
-/** 组合历史摘要注入文本;关闭「剧情摘要」注入或无启用摘要时返回空串(注入空串等于清除)。 */
 export function buildHistoryInjectionText(): string {
   if (!apiSettings.injection.history) return '';
   const chat = getContext()?.chat ?? null;
