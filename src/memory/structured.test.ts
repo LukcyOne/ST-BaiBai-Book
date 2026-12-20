@@ -1089,6 +1089,54 @@ describe('schema 与边界校验回归', () => {
     );
     expect(dupResolve.ok).toBe(false);
   });
+
+  it('跨轮重复完全一致的 update_plans 按幂等放行,不同变更与同轮重复仍拒绝', () => {
+    const identicalRepeat = mergeAndValidateSummaryToolCalls(
+      [toolCall('tc_rep', 'update_plans', { resolve: [{ id: 'p1', outcome: 'done', reason: '已取回' }] })],
+      '',
+      baseCtx,
+      {
+        requireSummary: false,
+        existingPlans: { resolve: [{ id: 'p1', outcome: 'done', reason: '已取回' }] },
+      },
+    );
+    expect(identicalRepeat.kind).toBe('toolCalls');
+    if (identicalRepeat.kind === 'toolCalls') {
+      expect(identicalRepeat.ok).toBe(true);
+      expect(identicalRepeat.validToolCallIds.has('tc_rep')).toBe(true);
+    }
+
+    const mutatedRepeat = mergeAndValidateSummaryToolCalls(
+      [toolCall('tc_mut', 'update_plans', { update: [{ id: 'p1', targetTime: '后天' }] })],
+      '',
+      baseCtx,
+      {
+        requireSummary: false,
+        existingPlans: { update: [{ id: 'p1', targetTime: '明天' }] },
+      },
+    );
+    expect(mutatedRepeat.kind).toBe('toolCalls');
+    if (mutatedRepeat.kind === 'toolCalls') {
+      expect(mutatedRepeat.ok).toBe(false);
+      expect(mutatedRepeat.validToolCallIds.has('tc_mut')).toBe(false);
+    }
+
+    const sameTurnDup = mergeAndValidateSummaryToolCalls(
+      [
+        toolCall('tc_a', 'update_plans', { resolve: [{ id: 'p1', outcome: 'done', reason: '已取回' }] }),
+        toolCall('tc_b', 'update_plans', { resolve: [{ id: 'p1', outcome: 'done', reason: '已取回' }] }),
+      ],
+      '',
+      baseCtx,
+      { requireSummary: false },
+    );
+    expect(sameTurnDup.kind).toBe('toolCalls');
+    if (sameTurnDup.kind === 'toolCalls') {
+      expect(sameTurnDup.ok).toBe(false);
+      expect(sameTurnDup.validToolCallIds.has('tc_a')).toBe(true);
+      expect(sameTurnDup.validToolCallIds.has('tc_b')).toBe(false);
+    }
+  });
 });
 
 

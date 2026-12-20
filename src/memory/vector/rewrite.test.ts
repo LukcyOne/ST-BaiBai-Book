@@ -303,6 +303,31 @@ describe('query rewrite:response_format 自动降级与能力缓存', () => {
     expect(extra1.response_format.type).toBe('json_schema');
     expect(extra2.response_format).toEqual({ type: 'json_object' });
   });
+
+  it('HTTP 400 JSON Bad Request 与 HTTP 200 带 type=invalid_request_error 的 Bad Request 均触发探测降级', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ error: { message: 'Bad Request' } }, { status: 400 }))
+      .mockResolvedValueOnce(
+        Response.json({ error: { message: 'Bad Request', type: 'invalid_request_error' } }, { status: 200 }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [{ message: { content: 'INTENT: 两档降级后纯文本成功\nQ1: 档案室 钥匙' } }],
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await rewriteQuery();
+    expect(res).toEqual({ intent: '两档降级后纯文本成功', queries: ['档案室 钥匙'] });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const extra0 = JSON.parse(JSON.parse(fetchMock.mock.calls[0][1]?.body as string).custom_include_body);
+    const extra1 = JSON.parse(JSON.parse(fetchMock.mock.calls[1][1]?.body as string).custom_include_body);
+    const extra2 = JSON.parse(JSON.parse(fetchMock.mock.calls[2][1]?.body as string).custom_include_body);
+    expect(extra0.response_format.type).toBe('json_schema');
+    expect(extra1.response_format).toEqual({ type: 'json_object' });
+    expect(extra2).toEqual({ enable_thinking: false });
+  });
 });
 
 

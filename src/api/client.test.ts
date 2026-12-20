@@ -7,6 +7,7 @@ import {
   ApiError,
   buildRequestBody,
   endpointCapabilityKey,
+  extractEnvelopeError,
   isAmbiguousProxyProtocolError,
   isCapabilityUnsupported,
   isProtocolUnsupportedError,
@@ -830,6 +831,113 @@ describe('requestCompletionResult:非标代理与流式边界回归', () => {
     expect(rUntrimmed.toolCalls).toHaveLength(1);
     expect(rUntrimmed.toolCalls[0].function.name).toBe('record_summary');
     expect(rUntrimmed.toolCalls[0].function.arguments).toBe('{"summary":"ok"}');
+  });
+
+  it('HTTP 400/422 JSON 错误体与带 OpenAI type/code 后缀的 Bad Request 识别为模糊协议错误,不误判鉴权或模型错', async () => {
+    mockStContext();
+    expect(
+      isAmbiguousProxyProtocolError(new ApiError('副 API 请求失败 (400): {"error":{"message":"Bad Request"}}', 400)),
+    ).toBe(true);
+    expect(
+      isAmbiguousProxyProtocolError(
+        new ApiError('副 API 请求失败 (422): {"error":{"message":"Unprocessable Entity"}}', 422),
+      ),
+    ).toBe(true);
+    expect(
+      isAmbiguousProxyProtocolError(new ApiError('副 API 请求失败 (400): {"error":true,"message":"Bad Request"}', 400)),
+    ).toBe(true);
+
+    const openAiBadReq = extractEnvelopeError({ error: { message: 'Bad Request', type: 'invalid_request_error' } });
+    expect(openAiBadReq).not.toBeNull();
+    expect(isAmbiguousProxyProtocolError(new ApiError(openAiBadReq!.message, openAiBadReq!.status))).toBe(true);
+
+    const code400BadReq = extractEnvelopeError({ error: { message: 'Bad Request', code: '400' } });
+    expect(code400BadReq).not.toBeNull();
+    expect(isAmbiguousProxyProtocolError(new ApiError(code400BadReq!.message, code400BadReq!.status))).toBe(true);
+
+    const authBadReq = extractEnvelopeError({ error: { message: 'Bad Request', type: 'authentication_error' } });
+    expect(isAmbiguousProxyProtocolError(new ApiError(authBadReq!.message, authBadReq!.status))).toBe(false);
+
+    const modelBadReq = extractEnvelopeError({ error: { message: 'Bad Request', code: 'model_not_found' } });
+    expect(isAmbiguousProxyProtocolError(new ApiError(modelBadReq!.message, modelBadReq!.status))).toBe(false);
+
+    const tempBadReq = extractEnvelopeError({ error: { message: 'Bad Request', param: 'temperature' } });
+    expect(isAmbiguousProxyProtocolError(new ApiError(tempBadReq!.message, tempBadReq!.status))).toBe(false);
+
+    const status503BadReq = extractEnvelopeError({ error: { message: 'Bad Request', code: '503' } });
+    expect(isAmbiguousProxyProtocolError(new ApiError(status503BadReq!.message, status503BadReq!.status))).toBe(false);
+
+    const noNumericStatusErr = extractEnvelopeError({
+      error: { message: 'Unsupported parameter', code: 'unsupported_parameter', type: 'invalid_request_error' },
+    });
+    expect(
+      isProtocolUnsupportedError(new ApiError(noNumericStatusErr!.message, noNumericStatusErr!.status), 'tools'),
+    ).toBe(true);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValueOnce(
+        Response.json(
+          {
+            error: {
+              message: `Invalid request payload: ${'x'.repeat(320)}`,
+              param: 'tools',
+              code: 'unsupported_parameter',
+            },
+          },
+          { status: 400 },
+        ),
+      ),
+    );
+    let longHttpErr: unknown;
+    try {
+      await requestCompletionResult(channel, [{ role: 'user', content: 'hi' }]);
+    } catch (e) {
+      longHttpErr = e;
+    }
+    expect(longHttpErr).toBeInstanceOf(ApiError);
+    expect((longHttpErr as ApiError).status).toBe(400);
+    expect(isProtocolUnsupportedError(longHttpErr, 'tools')).toBe(true);
+  });
+
+  it('流式 SSE 重复 id(省略 index 或复用 index:0)拆成独立工具调用,空白 delta 不吞掉 message.content', async () => {
+    mockStContext();
+    const dupIdNoIndexSse = [
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ id: 'dup_1', function: { name: 'record_summary', arguments: '{"summary":"ok"}' } }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ id: 'dup_1', function: { name: 'update_items', arguments: '{"add":[]}' } }] } }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('');
+    const dupIdSameIndexSse = [
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'dup_1', function: { name: 'record_summary', arguments: '{"summary":"ok"}' } }] } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'dup_1', function: { name: 'update_items', arguments: '{"add":[]}' } }] } }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('');
+    const whitespaceDeltaFallbackSse = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: ' \n\t ' } }] })}\n\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: {}, message: { content: '{"summary":"from-fallback"}' }, finish_reason: 'stop' }] })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(dupIdNoIndexSse))
+        .mockResolvedValueOnce(new Response(dupIdSameIndexSse))
+        .mockResolvedValueOnce(new Response(whitespaceDeltaFallbackSse)),
+    );
+
+    const r1 = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(r1.toolCalls.map(t => t.function.name)).toEqual(['record_summary', 'update_items']);
+    expect(r1.toolCalls.map(t => t.function.arguments)).toEqual(['{"summary":"ok"}', '{"add":[]}']);
+    expect(new Set(r1.toolCalls.map(t => t.id)).size).toBe(2);
+
+    const r2 = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(r2.toolCalls.map(t => t.function.name)).toEqual(['record_summary', 'update_items']);
+    expect(r2.toolCalls.map(t => t.function.arguments)).toEqual(['{"summary":"ok"}', '{"add":[]}']);
+    expect(new Set(r2.toolCalls.map(t => t.id)).size).toBe(2);
+
+    const r3 = await requestCompletionResult({ ...channel, stream: true }, [{ role: 'user', content: 'hi' }]);
+    expect(r3.content).toBe('{"summary":"from-fallback"}');
   });
 });
 
