@@ -272,8 +272,8 @@ export function renderHistoryNodesWithRelative(nodes: ViewNode[], now: string): 
     .join('\n\n');
 }
 
-/** 组合历史摘要注入文本;无启用摘要时返回空串(注入空串等于清除)。 */
 export function buildHistoryInjectionText(): string {
+  if (!apiSettings.injection.history) return '';
   const chat = getContext()?.chat ?? null;
 
   // 从森林选「最高存活压缩层」节点(被收纳的不重复、窗口内全文叶子不注入)

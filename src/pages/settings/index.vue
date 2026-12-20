@@ -1106,13 +1106,19 @@ function exportPublicApiDocument() {
 
       <!-- 注入设置 -->
       <Collapsible title="注入设置" :open="false">
-        <p class="bbs-field-hint">选择哪些状态块注入主对话(生成正文的请求)。这些开关<strong>只影响主模型看到的内容</strong>:副 API 摘要始终能看到全量状态、照常记录,关闭某项不会导致重复记录。时间/地点、计划/悬念与自定义变量保持常驻,不在此处开关。</p>
+        <p class="bbs-field-hint">选择哪些记忆内容(剧情摘要与各状态块)注入主对话(生成正文的请求)。除「角色对主角的了解」外,这些开关<strong>只影响主模型看到的内容</strong>:副 API 摘要始终能看到全量状态、照常记录,关闭某项不会导致重复记录。未开启「仅注入剧情摘要」时,时间/地点、计划/悬念与自定义变量保持常驻,不在此处开关。</p>
+
+        <label class="bbs-switch-row">
+          <span class="bbs-field-label">剧情摘要</span>
+          <input v-model="apiSettings.injection.history" type="checkbox" class="bbs-checkbox" />
+        </label>
+        <p class="bbs-field-hint">向主对话自动注入 [历史剧情摘要]。关闭后停止自动注入(适合预设自带摘要,或改用 <code v-pre>{{bbsHistory}}</code> / <code v-pre>{{bbsInjectedHistory}}</code> 宏手动放置的场合);后台摘要、总结、状态追踪、旧楼隐藏与公开宏均照常运行,重开即刻恢复注入。</p>
 
         <label class="bbs-switch-row">
           <span class="bbs-field-label">仅注入剧情摘要</span>
           <input v-model="apiSettings.summaryOnlyMode" type="checkbox" class="bbs-checkbox" />
         </label>
-        <p class="bbs-field-hint">兼容角色卡自带的变量系统。开启后仍会分析、保存并在柏宝书内展示物品、角色、场景、计划和变量,但不再把当前状态注入主模型(下方各块开关也随之不生效),也不再向后续楼层正文写入物品/变量变动旁注。已有楼层中的旁注不会主动清理;场景页的「前往」功能不受影响。</p>
+        <p class="bbs-field-hint">兼容角色卡自带的变量系统。开启后仍会分析、保存并在柏宝书内展示物品、角色、场景、计划和变量,但不再把当前状态注入主模型(下方各状态块开关也随之不生效),也不再向后续楼层正文写入物品/变量变动旁注。已有楼层中的旁注不会主动清理;场景页的「前往」功能不受影响。</p>
 
         <hr class="bbs-rule" />
 

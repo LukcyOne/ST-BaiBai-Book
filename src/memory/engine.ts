@@ -1980,4 +1980,10 @@ export function bindEngine(): void {
     () => apiSettings.summaryOnlyMode,
     () => refreshInjection(),
   );
+
+  watch(
+    () => apiSettings.injection,
+    () => refreshInjection(),
+    { deep: true },
+  );
 }
