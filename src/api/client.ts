@@ -444,7 +444,8 @@ async function requestCompletionResultAtUrl(
 
     if (!resp.ok) {
       const text = await resp.text().catch(() => '');
-      throw new ApiError(`副 API 请求失败 (${resp.status}): ${formatHttpErrorDetail(text)}`, resp.status);
+      const { message, status } = extractHttpError(text, resp.status);
+      throw new ApiError(`副 API 请求失败 (${resp.status}): ${message}`, status);
     }
 
     if (stream) {
@@ -558,15 +559,18 @@ export function extractEnvelopeError(data: unknown): UpstreamErrorInfo | null {
   };
 }
 
-export function formatHttpErrorDetail(rawText: string): string {
+export function extractHttpError(rawText: string, httpStatus: number): { message: string; status: number } {
   const trimmed = rawText.trim();
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
       const info = extractEnvelopeError(JSON.parse(trimmed));
-      if (info?.message) return info.message;
+      if (info) {
+        const status = PROTOCOL_REJECT_STATUSES.has(httpStatus) && info.status !== undefined ? info.status : httpStatus;
+        return { message: info.message || rawText.slice(0, 300), status };
+      }
     } catch {}
   }
-  return rawText.slice(0, 300);
+  return { message: rawText.slice(0, 300), status: httpStatus };
 }
 
 function assignUniqueToolCallIds(
@@ -721,7 +725,7 @@ function createSseAccumulator() {
     const msg = choice?.message && typeof choice.message === 'object' ? (choice.message as Record<string, unknown>) : undefined;
     if (msg && 'content' in msg) {
       const msgPiece = textOf(msg.content);
-      if (msgPiece) fallbackContent = msgPiece;
+      if (msgPiece.trim()) fallbackContent = msgPiece;
     }
 
     const deltaTools = delta?.tool_calls;

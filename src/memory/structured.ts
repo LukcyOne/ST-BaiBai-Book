@@ -2023,24 +2023,27 @@ export function mergeDraftWithCommittedTools(
 ): Partial<SummaryDelta> {
   if (Object.keys(draft).length === 0) return { ...committed };
   if (Object.keys(committed).length === 0) return { ...draft };
-  let baseDraft = draft;
-  if (draft.plans && committed.plans) {
+  const baseDraft: Partial<SummaryDelta> = { ...draft };
+  for (const key of ['protagonist', 'items', 'scenes', 'npcs', 'lifeDetails', 'knowledge', 'vars'] as const) {
+    if (committed[key] !== undefined) delete baseDraft[key];
+  }
+  if (baseDraft.plans && committed.plans) {
     const committedUpd = collectPlanRefKeys(committed.plans.update, openPlanCount);
     const committedRes = collectPlanRefKeys(committed.plans.resolve, openPlanCount);
-    const nextUpdate = draft.plans.update?.filter(item => {
+    const nextAdd = committed.plans.add?.length ? undefined : baseDraft.plans.add;
+    const nextUpdate = baseDraft.plans.update?.filter(item => {
       const key = parsePlanRefKey(item.id, openPlanCount);
       return !key || !committedUpd.has(key);
     });
-    const nextResolve = draft.plans.resolve?.filter(item => {
+    const nextResolve = baseDraft.plans.resolve?.filter(item => {
       const key = parsePlanRefKey(typeof item === 'string' ? item : item.id, openPlanCount);
       return !key || !committedRes.has(key);
     });
     const nextPlans: NonNullable<SummaryDelta['plans']> = {
-      ...(draft.plans.add?.length ? { add: draft.plans.add } : {}),
+      ...(nextAdd?.length ? { add: nextAdd } : {}),
       ...(nextUpdate?.length ? { update: nextUpdate } : {}),
       ...(nextResolve?.length ? { resolve: nextResolve } : {}),
     };
-    baseDraft = { ...draft };
     if (Object.keys(nextPlans).length > 0) baseDraft.plans = nextPlans;
     else delete baseDraft.plans;
   }

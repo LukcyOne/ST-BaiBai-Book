@@ -240,7 +240,9 @@ export async function runStructuredSummary(
           const effectiveBefore = buildEffectiveView();
           const needSummary = summaryIncompleteIssues(effectiveBefore, ctx).length > 0;
           const contentBase = mergeSummaryDeltas(recordSummaryDraft, committedTools, { dedupeArrays: true });
-          const existingRecord = pickRecordSummaryFields(isContentTurn ? contentBase : effectiveBefore);
+          const existingRecord = pickRecordSummaryFields(
+            isContentTurn && prevTurnKind !== 'toolCalls' ? contentBase : effectiveBefore,
+          );
           const merged = mergeAndValidateSummaryToolCalls(turnToolCalls, res.content, ctx, {
             requireSummary: needSummary,
             allowZeroCallConfirm: !needSummary && prevTurnKind === 'toolCalls' && !truncated,
@@ -275,7 +277,7 @@ export async function runStructuredSummary(
                 (!contentDraft.delta.summary && lastIssues.length <= contentDraft.issueCount));
             if (shouldReplaceDraft) {
               contentDraft = { delta: patch, issueCount: lastIssues.length };
-              recordSummaryDraft = {};
+              if (patch.summary) recordSummaryDraft = {};
             }
           } else {
             if (Object.keys(merged.validatedDelta).length > 0) {

@@ -18,7 +18,7 @@ import { getContext } from '@/st/context';
 import {
   ApiError,
   extractEnvelopeError,
-  formatHttpErrorDetail,
+  extractHttpError,
   GENERATE_URL,
   isAmbiguousProxyProtocolError,
   isCapabilityUnsupported,
@@ -281,7 +281,8 @@ export async function rewriteQuery(signal?: AbortSignal): Promise<RewriteResult>
 
     if (!resp.ok) {
       const t = await resp.text().catch(() => '');
-      const err = new ApiError(`Query 重写 API ${resp.status}: ${formatHttpErrorDetail(t)}`, resp.status);
+      const { message, status } = extractHttpError(t, resp.status);
+      const err = new ApiError(`Query 重写 API ${resp.status}: ${message}`, status);
       if (tier !== 'text' && isProtocolUnsupportedError(err, tier)) {
         markCapabilityUnsupported(baseUrl, ep.model, tier, capScope);
         console.warn(`[柏宝书] Query 重写端点不支持 ${tier} 协议,本次会话自动降级:`, err.message);
